@@ -3,12 +3,16 @@ Inventory Service handling parts catalog, stock level calculations, and inventor
 """
 
 import logging
-from typing import List, Optional, Dict, Any
+import time
+import uuid
+from typing import List, Optional, Dict, Any, Tuple
 from fastapi import HTTPException, status
 from psycopg import errors
 
 from database.connection import get_db_connection
 from database.queries import (
+    INVENTORY_FROM_JOIN,
+    INVENTORY_SELECT_COLUMNS,
     SELECT_ALL_PARTS,
     SELECT_PART_BY_ID,
     INSERT_PART,
@@ -68,6 +72,63 @@ def build_inventory_dict(r: dict) -> dict:
     item["depot"] = DEPOT_NAME
     item["daysOfSupply"] = max(1, round(qty / 3)) if qty > 0 else 0
     return item
+
+
+INVENTORY_SORT_COLUMNS: Dict[str, str] = {
+    "part_id": "p.part_id",
+    "part_number": "p.part_number",
+    "sku": "p.part_number",
+    "part_name": "p.part_name",
+    "name": "p.part_name",
+    "category": "p.category",
+    "criticality": "COALESCE(p.criticality, 'Essential')",
+    "standard_cost": "COALESCE(p.standard_cost, 0.0)",
+    "unit_cost": "COALESCE(p.standard_cost, 0.0)",
+    "current_stock": "COALESCE(i.current_stock, 0)",
+    "quantity": "COALESCE(i.current_stock, 0)",
+    "reorder_point": "COALESCE(i.reorder_point, p.reorder_point, 10)",
+    "safety_stock": "COALESCE(i.safety_stock, p.safety_stock, 5)",
+    "inventory_value": "COALESCE(i.inventory_value, COALESCE(i.current_stock, 0) * COALESCE(p.standard_cost, 0.0))",
+    "last_updated": "COALESCE(i.last_updated, p.created_date)",
+}
+
+
+def _build_inventory_filters(
+    search: Optional[str],
+    category: Optional[str],
+    criticality: Optional[str],
+    status_filter: Optional[str],
+) -> Tuple[str, List[Any]]:
+    """Builds parameterized WHERE clauses for inventory queries."""
+    clauses: List[str] = ["1=1"]
+    params: List[Any] = []
+
+    if search and search.strip():
+        pattern = f"%{search.strip()}%"
+        clauses.append("(p.part_name ILIKE %s OR p.part_number ILIKE %s OR p.category ILIKE %s)")
+        params.extend([pattern, pattern, pattern])
+
+    if category and category.strip():
+        clauses.append("LOWER(p.category) = LOWER(%s)")
+        params.append(category.strip())
+
+    if criticality and criticality.strip():
+        clauses.append("LOWER(COALESCE(p.criticality, 'Essential')) = LOWER(%s)")
+        params.append(criticality.strip())
+
+    if status_filter and status_filter.strip():
+        st = status_filter.strip().lower()
+        if st == "critical":
+            clauses.append("COALESCE(i.current_stock, 0) <= COALESCE(i.safety_stock, p.safety_stock, 5)")
+        elif st == "warning":
+            clauses.append(
+                "COALESCE(i.current_stock, 0) > COALESCE(i.safety_stock, p.safety_stock, 5) "
+                "AND COALESCE(i.current_stock, 0) <= COALESCE(i.reorder_point, p.reorder_point, 10)"
+            )
+        elif st == "healthy":
+            clauses.append("COALESCE(i.current_stock, 0) > COALESCE(i.reorder_point, p.reorder_point, 10)")
+
+    return " AND ".join(clauses), params
 
 
 class InventoryService:
@@ -184,10 +245,87 @@ class InventoryService:
                     raise HTTPException(status_code=404, detail=f"Part with id {part_id} not found.")
 
     @staticmethod
-    def get_inventory() -> List[dict]:
+    def get_inventory(
+        limit: int = 25,
+        offset: int = 0,
+        search: Optional[str] = None,
+        category: Optional[str] = None,
+        criticality: Optional[str] = None,
+        status_filter: Optional[str] = None,
+        sort_by: str = "part_name",
+        sort_order: str = "asc",
+        request_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        req_id = request_id or uuid.uuid4().hex[:12]
+        t_start = time.perf_counter()
+
+        sort_col = INVENTORY_SORT_COLUMNS.get(sort_by, "p.part_name")
+        direction = "DESC" if str(sort_order).lower() == "desc" else "ASC"
+        where_sql, params = _build_inventory_filters(search, category, criticality, status_filter)
+
+        query = f"""
+            SELECT
+                {INVENTORY_SELECT_COLUMNS},
+                COUNT(*) OVER() AS _total_count
+            {INVENTORY_FROM_JOIN}
+            WHERE {where_sql}
+            ORDER BY {sort_col} {direction}, p.part_id ASC
+            LIMIT %s OFFSET %s
+        """
+        query_params = [*params, limit, offset]
+
+        t_before_conn = time.perf_counter()
         with get_db_connection() as conn:
-            rows = conn.execute(SELECT_ALL_INVENTORY).fetchall()
-            return [build_inventory_dict(dict(r)) for r in rows]
+            t_after_conn = time.perf_counter()
+            conn_acquire_ms = (t_after_conn - t_before_conn) * 1000.0
+
+            t_before_sql = time.perf_counter()
+            rows = conn.execute(query, query_params).fetchall()
+            if rows:
+                total = int(rows[0]["_total_count"])
+            elif offset > 0:
+                count_row = conn.execute(
+                    f"SELECT COUNT(*) AS total {INVENTORY_FROM_JOIN} WHERE {where_sql}",
+                    params,
+                ).fetchone()
+                total = int(count_row["total"]) if count_row else 0
+            else:
+                total = 0
+            t_after_sql = time.perf_counter()
+            sql_exec_ms = (t_after_sql - t_before_sql) * 1000.0
+
+        t_before_ser = time.perf_counter()
+        items = []
+        for r in rows:
+            row_dict = dict(r)
+            row_dict.pop("_total_count", None)
+            item_dict = build_inventory_dict(row_dict)
+            items.append(InventoryItemResponse.model_validate(item_dict))
+        t_after_ser = time.perf_counter()
+        serialize_ms = (t_after_ser - t_before_ser) * 1000.0
+        total_ms = (t_after_ser - t_start) * 1000.0
+
+        logger.info(
+            "inventory.list request_id=%s total=%d returned=%d limit=%d offset=%d "
+            "conn_acquire_ms=%.2f sql_exec_ms=%.2f serialize_ms=%.2f total_ms=%.2f",
+            req_id,
+            total,
+            len(items),
+            limit,
+            offset,
+            conn_acquire_ms,
+            sql_exec_ms,
+            serialize_ms,
+            total_ms,
+        )
+
+        return {
+            "items": items,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": (offset + len(items)) < total,
+        }
 
     @staticmethod
     def get_inventory_for_part(part_id: int) -> dict:

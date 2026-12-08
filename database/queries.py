@@ -30,81 +30,57 @@ INSERT_PART = """
 DELETE_PART = "DELETE FROM parts WHERE part_id = %s RETURNING part_id"
 
 # Inventory Queries
-SELECT_ALL_INVENTORY = """
-    SELECT 
-        COALESCE(i.inventory_id, p.part_id) AS id,
-        i.inventory_id,
-        p.part_id,
-        p.part_number,
-        p.part_number AS sku,
-        p.part_name,
-        p.part_name AS name,
-        p.part_name AS part,
-        p.category,
-        p.sub_category,
-        COALESCE(p.criticality, 'Essential') AS criticality,
-        COALESCE(p.standard_cost, 0.0) AS standard_cost,
-        COALESCE(p.standard_cost, 0.0) AS unit_cost,
-        COALESCE(i.average_unit_cost, p.standard_cost, 0.0) AS average_unit_cost,
-        COALESCE(i.current_stock, 0) AS current_stock,
-        COALESCE(i.current_stock, 0) AS quantity,
-        COALESCE(i.current_stock, 0) AS "currentStock",
-        COALESCE(i.reserved_stock, 0) AS reserved_stock,
-        COALESCE(i.available_stock, COALESCE(i.current_stock, 0) - COALESCE(i.reserved_stock, 0)) AS available_stock,
-        COALESCE(i.stock_in_transit, 0) AS stock_in_transit,
-        COALESCE(i.reorder_point, p.reorder_point, 10) AS reorder_point,
-        COALESCE(i.reorder_point, p.reorder_point, 10) AS "reorderPoint",
-        COALESCE(i.safety_stock, p.safety_stock, 5) AS safety_stock,
-        COALESCE(i.safety_stock, p.safety_stock, 5) AS "safetyStock",
-        COALESCE(i.maximum_stock, 50) AS maximum_stock,
-        COALESCE(i.maximum_stock, 50) AS max_stock,
-        COALESCE(i.maximum_stock, 50) AS "maxStock",
-        COALESCE(i.inventory_value, COALESCE(i.current_stock, 0) * COALESCE(p.standard_cost, 0.0)) AS inventory_value,
-        i.last_receipt_date,
-        i.last_issue_date,
-        COALESCE(i.last_updated, p.created_date, NOW()) AS last_updated,
-        COALESCE(i.last_updated, p.created_date, NOW()) AS updated_at
-    FROM parts p
-    LEFT JOIN inventory i ON i.part_id = p.part_id
-    ORDER BY p.part_name ASC
+INVENTORY_SELECT_COLUMNS = """
+    COALESCE(i.inventory_id, p.part_id) AS id,
+    i.inventory_id,
+    p.part_id,
+    p.part_number,
+    p.part_number AS sku,
+    p.part_name,
+    p.part_name AS name,
+    p.part_name AS part,
+    p.category,
+    p.sub_category,
+    COALESCE(p.criticality, 'Essential') AS criticality,
+    COALESCE(p.standard_cost, 0.0) AS standard_cost,
+    COALESCE(p.standard_cost, 0.0) AS unit_cost,
+    COALESCE(i.average_unit_cost, p.standard_cost, 0.0) AS average_unit_cost,
+    COALESCE(i.current_stock, 0) AS current_stock,
+    COALESCE(i.current_stock, 0) AS quantity,
+    COALESCE(i.current_stock, 0) AS "currentStock",
+    COALESCE(i.reserved_stock, 0) AS reserved_stock,
+    COALESCE(i.available_stock, COALESCE(i.current_stock, 0) - COALESCE(i.reserved_stock, 0)) AS available_stock,
+    COALESCE(i.stock_in_transit, 0) AS stock_in_transit,
+    COALESCE(i.reorder_point, p.reorder_point, 10) AS reorder_point,
+    COALESCE(i.reorder_point, p.reorder_point, 10) AS "reorderPoint",
+    COALESCE(i.safety_stock, p.safety_stock, 5) AS safety_stock,
+    COALESCE(i.safety_stock, p.safety_stock, 5) AS "safetyStock",
+    COALESCE(i.maximum_stock, 50) AS maximum_stock,
+    COALESCE(i.maximum_stock, 50) AS max_stock,
+    COALESCE(i.maximum_stock, 50) AS "maxStock",
+    COALESCE(i.inventory_value, COALESCE(i.current_stock, 0) * COALESCE(p.standard_cost, 0.0)) AS inventory_value,
+    i.last_receipt_date,
+    i.last_issue_date,
+    COALESCE(i.last_updated, p.created_date, NOW()) AS last_updated,
+    COALESCE(i.last_updated, p.created_date, NOW()) AS updated_at
 """
 
-SELECT_INVENTORY_BY_PART_ID = """
-    SELECT 
-        COALESCE(i.inventory_id, p.part_id) AS id,
-        i.inventory_id,
-        p.part_id,
-        p.part_number,
-        p.part_number AS sku,
-        p.part_name,
-        p.part_name AS name,
-        p.part_name AS part,
-        p.category,
-        p.sub_category,
-        COALESCE(p.criticality, 'Essential') AS criticality,
-        COALESCE(p.standard_cost, 0.0) AS standard_cost,
-        COALESCE(p.standard_cost, 0.0) AS unit_cost,
-        COALESCE(i.average_unit_cost, p.standard_cost, 0.0) AS average_unit_cost,
-        COALESCE(i.current_stock, 0) AS current_stock,
-        COALESCE(i.current_stock, 0) AS quantity,
-        COALESCE(i.current_stock, 0) AS "currentStock",
-        COALESCE(i.reserved_stock, 0) AS reserved_stock,
-        COALESCE(i.available_stock, COALESCE(i.current_stock, 0) - COALESCE(i.reserved_stock, 0)) AS available_stock,
-        COALESCE(i.stock_in_transit, 0) AS stock_in_transit,
-        COALESCE(i.reorder_point, p.reorder_point, 10) AS reorder_point,
-        COALESCE(i.reorder_point, p.reorder_point, 10) AS "reorderPoint",
-        COALESCE(i.safety_stock, p.safety_stock, 5) AS safety_stock,
-        COALESCE(i.safety_stock, p.safety_stock, 5) AS "safetyStock",
-        COALESCE(i.maximum_stock, 50) AS maximum_stock,
-        COALESCE(i.maximum_stock, 50) AS max_stock,
-        COALESCE(i.maximum_stock, 50) AS "maxStock",
-        COALESCE(i.inventory_value, COALESCE(i.current_stock, 0) * COALESCE(p.standard_cost, 0.0)) AS inventory_value,
-        i.last_receipt_date,
-        i.last_issue_date,
-        COALESCE(i.last_updated, p.created_date, NOW()) AS last_updated,
-        COALESCE(i.last_updated, p.created_date, NOW()) AS updated_at
+INVENTORY_FROM_JOIN = """
     FROM parts p
     LEFT JOIN inventory i ON i.part_id = p.part_id
+"""
+
+SELECT_ALL_INVENTORY = f"""
+    SELECT
+        {INVENTORY_SELECT_COLUMNS}
+    {INVENTORY_FROM_JOIN}
+    ORDER BY p.part_name ASC, p.part_id ASC
+"""
+
+SELECT_INVENTORY_BY_PART_ID = f"""
+    SELECT
+        {INVENTORY_SELECT_COLUMNS}
+    {INVENTORY_FROM_JOIN}
     WHERE p.part_id = %s
 """
 

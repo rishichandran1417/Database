@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, List, Optional
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
@@ -153,6 +153,16 @@ class InventoryItemResponse(BaseModel):
     status: str  # Healthy, Warning, Critical
     stockoutRisk: str  # Low, Medium, High
     daysOfSupply: Optional[int] = 0
+
+    model_config = ConfigDict(from_attributes=True, populate_by_name=True)
+
+
+class PaginatedInventoryResponse(BaseModel):
+    items: List[InventoryItemResponse]
+    total: int
+    limit: int
+    offset: int
+    has_more: bool
 
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
 

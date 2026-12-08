@@ -83,9 +83,13 @@ def run_unit_tests():
             assert res.status_code == 200
             print(f"PASS: GET /api/v1/db/parts returns {len(res.json())} parts")
 
-            res = client.get("/api/v1/db/inventory")
+            res = client.get("/api/v1/db/inventory?limit=25&offset=0")
             assert res.status_code == 200
-            print(f"PASS: GET /api/v1/db/inventory returns {len(res.json())} inventory records")
+            inv_data = res.json()
+            assert len(inv_data["items"]) == 25
+            assert inv_data["total"] >= 1000
+            assert res.headers.get("X-Total-Count") == str(inv_data["total"])
+            print(f"PASS: GET /api/v1/db/inventory returns {len(inv_data['items'])} of {inv_data['total']} inventory records")
 
             res = client.get("/api/v1/db/suppliers")
             assert res.status_code == 200

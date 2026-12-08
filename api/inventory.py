@@ -2,8 +2,9 @@
 Inventory and Parts Catalog API Router.
 """
 
+import uuid
 from typing import List, Optional
-from fastapi import APIRouter, Depends, Query, HTTPException, status
+from fastapi import APIRouter, Depends, Query, HTTPException, Request, Response, status
 
 from utils.validation import verify_api_key
 from services.inventory_service import InventoryService
@@ -13,6 +14,7 @@ from schemas.inventory import (
     PartResponse,
     InventoryUpdate,
     InventoryItemResponse,
+    PaginatedInventoryResponse,
     InventoryTransactionCreate,
     InventoryTransactionResponse,
 )
@@ -49,10 +51,35 @@ def delete_part(part_id: int):
 
 
 # Inventory stock
-@router.get("/inventory", response_model=List[InventoryItemResponse])
-@router.get("/inventory/inventory", response_model=List[InventoryItemResponse], include_in_schema=False)
-def get_inventory():
-    return InventoryService.get_inventory()
+@router.get("/inventory", response_model=PaginatedInventoryResponse)
+@router.get("/inventory/inventory", response_model=PaginatedInventoryResponse, include_in_schema=False)
+def get_inventory(
+    request: Request,
+    response: Response,
+    limit: int = Query(25, ge=1, le=100, description="Page size (default 25, max 100)"),
+    offset: int = Query(0, ge=0, description="Pagination offset"),
+    search: Optional[str] = Query(None, description="Search by part name, part number, or category"),
+    category: Optional[str] = Query(None, description="Filter by category"),
+    criticality: Optional[str] = Query(None, description="Filter by criticality"),
+    status_filter: Optional[str] = Query(None, alias="status", description="Filter by stock status: Critical, Warning, Healthy"),
+    sort_by: str = Query("part_name", description="Sort field"),
+    sort_order: str = Query("asc", description="Sort direction: asc or desc"),
+):
+    req_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
+    result = InventoryService.get_inventory(
+        limit=limit,
+        offset=offset,
+        search=search,
+        category=category,
+        criticality=criticality,
+        status_filter=status_filter,
+        sort_by=sort_by,
+        sort_order=sort_order,
+        request_id=req_id,
+    )
+    response.headers["X-Total-Count"] = str(result["total"])
+    response.headers["X-Request-ID"] = req_id
+    return result
 
 
 @router.get("/inventory/{part_id}", response_model=InventoryItemResponse)

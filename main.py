@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import APIRouter, FastAPI, HTTPException, status
+from fastapi import APIRouter, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -208,8 +208,31 @@ from services.procurement_service import ProcurementService
 
 
 @app.get("/inventory", include_in_schema=False)
-def root_inventory():
-    return InventoryService.get_inventory()
+def root_inventory(
+    request: Request,
+    response: Response,
+    limit: int = Query(25, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    search: Optional[str] = None,
+    category: Optional[str] = None,
+    criticality: Optional[str] = None,
+    status_filter: Optional[str] = Query(None, alias="status"),
+    sort_by: str = Query("part_name"),
+    sort_order: str = Query("asc"),
+):
+    from api.inventory import get_inventory
+    return get_inventory(
+        request=request,
+        response=response,
+        limit=limit,
+        offset=offset,
+        search=search,
+        category=category,
+        criticality=criticality,
+        status_filter=status_filter,
+        sort_by=sort_by,
+        sort_order=sort_order,
+    )
 
 
 @app.get("/parts", include_in_schema=False)
