@@ -1,7 +1,9 @@
+
 import os
 import logging
 from typing import Generator
 from contextlib import contextmanager
+
 import psycopg
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
@@ -13,13 +15,19 @@ logger = logging.getLogger("ksrtc_backend.database")
 
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 
-# Convert postgres:// to postgresql:// if needed (e.g. Heroku / older Render links)
+# Convert older postgres:// URLs to postgresql://
 if DATABASE_URL.startswith("postgres://"):
-    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql://", 1)
+    DATABASE_URL = DATABASE_URL.replace(
+        "postgres://", "postgresql://", 1
+    )
 
-# Schema definitions matching exact Neon PostgreSQL schema
+
+# ============================================================
+# DATABASE SCHEMA
+# ============================================================
+
 SCHEMA_SQL = """
--- 1. parts table
+-- 1. PARTS
 CREATE TABLE IF NOT EXISTS parts (
     part_id SERIAL PRIMARY KEY,
     part_number VARCHAR(100) UNIQUE NOT NULL,
@@ -40,7 +48,7 @@ CREATE TABLE IF NOT EXISTS parts (
     created_date TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 2. vendors table
+-- 2. VENDORS
 CREATE TABLE IF NOT EXISTS vendors (
     vendor_id SERIAL PRIMARY KEY,
     vendor_code VARCHAR(100) UNIQUE NOT NULL,
@@ -60,7 +68,7 @@ CREATE TABLE IF NOT EXISTS vendors (
     vendor_since TIMESTAMPTZ DEFAULT NOW()
 );
 
--- 3. purchase_orders table
+-- 3. PURCHASE ORDERS
 CREATE TABLE IF NOT EXISTS purchase_orders (
     po_id SERIAL PRIMARY KEY,
     po_number VARCHAR(100) UNIQUE NOT NULL,
@@ -75,26 +83,31 @@ CREATE TABLE IF NOT EXISTS purchase_orders (
     created_by VARCHAR(255) DEFAULT 'Procurement Officer'
 );
 
--- 4. purchase_order_items table
+-- 4. PURCHASE ORDER ITEMS
 CREATE TABLE IF NOT EXISTS purchase_order_items (
     po_item_id SERIAL PRIMARY KEY,
-    po_id INT NOT NULL REFERENCES purchase_orders(po_id) ON DELETE CASCADE,
-    part_id INT NOT NULL REFERENCES parts(part_id) ON DELETE CASCADE,
+    po_id INT NOT NULL REFERENCES purchase_orders(po_id)
+        ON DELETE CASCADE,
+    part_id INT NOT NULL REFERENCES parts(part_id)
+        ON DELETE CASCADE,
     ordered_quantity INT NOT NULL CHECK (ordered_quantity > 0),
     unit_price NUMERIC(12, 2) NOT NULL CHECK (unit_price >= 0),
     discount_percentage NUMERIC(5, 2) DEFAULT 0.00,
     tax_percentage NUMERIC(5, 2) DEFAULT 0.00,
     line_total NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
-    received_quantity INT NOT NULL DEFAULT 0 CHECK (received_quantity >= 0),
+    received_quantity INT NOT NULL DEFAULT 0
+        CHECK (received_quantity >= 0),
     pending_quantity INT NOT NULL DEFAULT 0,
     item_status VARCHAR(50) DEFAULT 'Pending'
 );
 
--- 5. inventory table
+-- 5. INVENTORY
 CREATE TABLE IF NOT EXISTS inventory (
     inventory_id SERIAL PRIMARY KEY,
-    part_id INT UNIQUE NOT NULL REFERENCES parts(part_id) ON DELETE CASCADE,
-    current_stock INT NOT NULL DEFAULT 0 CHECK (current_stock >= 0),
+    part_id INT UNIQUE NOT NULL REFERENCES parts(part_id)
+        ON DELETE CASCADE,
+    current_stock INT NOT NULL DEFAULT 0
+        CHECK (current_stock >= 0),
     reserved_stock INT NOT NULL DEFAULT 0,
     available_stock INT NOT NULL DEFAULT 0,
     stock_in_transit INT NOT NULL DEFAULT 0,
@@ -108,10 +121,11 @@ CREATE TABLE IF NOT EXISTS inventory (
     last_updated TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- Auxiliary tables for ML forecasting, inventory audit, and optimization
+-- 6. INVENTORY TRANSACTIONS
 CREATE TABLE IF NOT EXISTS inventory_transactions (
     id SERIAL PRIMARY KEY,
-    part_id INT NOT NULL REFERENCES parts(part_id) ON DELETE CASCADE,
+    part_id INT NOT NULL REFERENCES parts(part_id)
+        ON DELETE CASCADE,
     transaction_type VARCHAR(50) NOT NULL,
     quantity INT NOT NULL,
     reference_type VARCHAR(50),
@@ -120,37 +134,50 @@ CREATE TABLE IF NOT EXISTS inventory_transactions (
     notes TEXT
 );
 
+-- 7. DEMAND HISTORY
 CREATE TABLE IF NOT EXISTS demand_history (
     id SERIAL PRIMARY KEY,
-    part_id INT NOT NULL REFERENCES parts(part_id) ON DELETE CASCADE,
+    part_id INT NOT NULL REFERENCES parts(part_id)
+        ON DELETE CASCADE,
     date DATE NOT NULL,
-    quantity_consumed INT NOT NULL CHECK (quantity_consumed >= 0),
+    quantity_consumed INT NOT NULL
+        CHECK (quantity_consumed >= 0),
     depot VARCHAR(255) NOT NULL DEFAULT 'KSRTC Central Stores',
-    CONSTRAINT uq_part_date_depot UNIQUE (part_id, date, depot)
+    CONSTRAINT uq_part_date_depot
+        UNIQUE (part_id, date, depot)
 );
 
+-- 8. FORECASTS
 CREATE TABLE IF NOT EXISTS forecasts (
     id SERIAL PRIMARY KEY,
-    part_id INT NOT NULL REFERENCES parts(part_id) ON DELETE CASCADE,
+    part_id INT NOT NULL REFERENCES parts(part_id)
+        ON DELETE CASCADE,
     forecast_date DATE NOT NULL,
-    forecast_quantity NUMERIC(10, 2) NOT NULL CHECK (forecast_quantity >= 0),
+    forecast_quantity NUMERIC(10, 2) NOT NULL
+        CHECK (forecast_quantity >= 0),
     model_name VARCHAR(100) NOT NULL,
     model_version VARCHAR(50) NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- 9. PROCUREMENT RECOMMENDATIONS
 CREATE TABLE IF NOT EXISTS procurement_recommendations (
     id SERIAL PRIMARY KEY,
-    part_id INT NOT NULL REFERENCES parts(part_id) ON DELETE CASCADE,
-    recommended_quantity INT NOT NULL CHECK (recommended_quantity >= 0),
-    unit_cost NUMERIC(12, 2) NOT NULL CHECK (unit_cost >= 0),
-    estimated_cost NUMERIC(14, 2) NOT NULL CHECK (estimated_cost >= 0),
+    part_id INT NOT NULL REFERENCES parts(part_id)
+        ON DELETE CASCADE,
+    recommended_quantity INT NOT NULL
+        CHECK (recommended_quantity >= 0),
+    unit_cost NUMERIC(12, 2) NOT NULL
+        CHECK (unit_cost >= 0),
+    estimated_cost NUMERIC(14, 2) NOT NULL
+        CHECK (estimated_cost >= 0),
     priority VARCHAR(50) NOT NULL,
     reason TEXT,
     model_name VARCHAR(100) NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- 10. MODEL RUNS
 CREATE TABLE IF NOT EXISTS model_runs (
     id SERIAL PRIMARY KEY,
     model_name VARCHAR(100) NOT NULL,
@@ -160,94 +187,221 @@ CREATE TABLE IF NOT EXISTS model_runs (
     metrics_json JSONB DEFAULT '{}'::jsonb
 );
 
--- Performance Indexes
-CREATE INDEX IF NOT EXISTS idx_parts_part_number ON parts(part_number);
-CREATE INDEX IF NOT EXISTS idx_parts_category ON parts(category);
-CREATE INDEX IF NOT EXISTS idx_inventory_part_id ON inventory(part_id);
-CREATE INDEX IF NOT EXISTS idx_demand_part_date ON demand_history(part_id, date);
-CREATE INDEX IF NOT EXISTS idx_forecasts_part_date ON forecasts(part_id, forecast_date);
-CREATE INDEX IF NOT EXISTS idx_po_vendor_id ON purchase_orders(vendor_id);
-CREATE INDEX IF NOT EXISTS idx_po_items_po_id ON purchase_order_items(po_id);
-CREATE INDEX IF NOT EXISTS idx_inv_tx_part_id ON inventory_transactions(part_id);
+-- PERFORMANCE INDEXES
+CREATE INDEX IF NOT EXISTS idx_parts_part_number
+    ON parts(part_number);
+
+CREATE INDEX IF NOT EXISTS idx_parts_category
+    ON parts(category);
+
+CREATE INDEX IF NOT EXISTS idx_inventory_part_id
+    ON inventory(part_id);
+
+CREATE INDEX IF NOT EXISTS idx_demand_part_date
+    ON demand_history(part_id, date);
+
+CREATE INDEX IF NOT EXISTS idx_forecasts_part_date
+    ON forecasts(part_id, forecast_date);
+
+CREATE INDEX IF NOT EXISTS idx_po_vendor_id
+    ON purchase_orders(vendor_id);
+
+CREATE INDEX IF NOT EXISTS idx_po_items_po_id
+    ON purchase_order_items(po_id);
+
+CREATE INDEX IF NOT EXISTS idx_inv_tx_part_id
+    ON inventory_transactions(part_id);
 """
+
+
+# ============================================================
+# REQUIRED APPLICATION TABLES
+# ============================================================
+
+REQUIRED_TABLES = {
+    "parts",
+    "vendors",
+    "purchase_orders",
+    "purchase_order_items",
+    "inventory",
+    "inventory_transactions",
+    "demand_history",
+    "forecasts",
+    "procurement_recommendations",
+    "model_runs",
+}
+
+
+# ============================================================
+# CONNECTION POOL
+# ============================================================
 
 _pool: ConnectionPool | None = None
 
 
 def get_connection_pool() -> ConnectionPool:
     global _pool
+
     db_url = os.getenv("DATABASE_URL", "").strip()
+
     if db_url.startswith("postgres://"):
-        db_url = db_url.replace("postgres://", "postgresql://", 1)
+        db_url = db_url.replace(
+            "postgres://", "postgresql://", 1
+        )
+
+    if not db_url:
+        raise RuntimeError(
+            "DATABASE_URL is not set in environment. "
+            "Configure it in your .env file or Render dashboard."
+        )
 
     if _pool is None:
-        if not db_url:
-            raise RuntimeError(
-                "DATABASE_URL is not set in environment. "
-                "Please configure DATABASE_URL in your .env or Render dashboard."
-            )
         _pool = ConnectionPool(
             conninfo=db_url,
             min_size=1,
             max_size=10,
-            kwargs={"row_factory": dict_row, "autocommit": False},
+            kwargs={
+                "row_factory": dict_row,
+                "autocommit": False,
+            },
+            open=True,
         )
+
     return _pool
 
 
 def close_connection_pool():
     global _pool
+
     if _pool is not None:
         _pool.close()
         _pool = None
 
 
+# ============================================================
+# DATABASE CONNECTION
+# ============================================================
+
 @contextmanager
 def get_db_connection() -> Generator[psycopg.Connection, None, None]:
-    """Yields a database connection with dict_row factory."""
-    db_url = os.getenv("DATABASE_URL", "").strip()
-    if db_url.startswith("postgres://"):
-        db_url = db_url.replace("postgres://", "postgresql://", 1)
+    """Get a database connection from the connection pool."""
 
-    if not db_url:
-        raise RuntimeError("DATABASE_URL environment variable is missing.")
+    pool = get_connection_pool()
 
-    pool = None
-    try:
-        pool = get_connection_pool()
-        with pool.connection() as conn:
-            yield conn
-    except Exception as e:
-        if pool is None:
-            with psycopg.connect(db_url, row_factory=dict_row) as conn:
-                yield conn
-        else:
-            raise e
+    with pool.connection() as conn:
+        yield conn
 
+
+# ============================================================
+# DATABASE INITIALIZATION
+# ============================================================
 
 def init_db():
-    """Ensures necessary tables and indexes exist without modifying existing Neon columns."""
+    """
+    Create missing application tables and indexes.
+    Verify that all required tables exist.
+    Log SQL errors instead of silently ignoring them.
+    """
+
     db_url = os.getenv("DATABASE_URL", "").strip()
+
     if not db_url:
-        logger.warning("DATABASE_URL is empty; skipping database initialization.")
-        return
+        raise RuntimeError(
+            "DATABASE_URL is empty. Database initialization aborted."
+        )
 
-    logger.info("Verifying database schema...")
+    logger.info("Starting database schema initialization...")
+
     with get_db_connection() as conn:
-        for stmt in SCHEMA_SQL.split(";"):
-            stmt_clean = stmt.strip()
-            if stmt_clean:
-                try:
-                    with conn.transaction():
-                        conn.execute(stmt_clean)
-                except Exception as ex:
-                    logger.debug(f"Schema statement notice: {ex}")
 
-    logger.info("Database schema verified successfully.")
+        # Confirm database connection target
+        db_info = conn.execute("""
+            SELECT
+                current_database() AS database_name,
+                current_schema() AS schema_name,
+                current_user AS database_user
+        """).fetchone()
 
+        logger.info(
+            "Connected to database: %s | Schema: %s | User: %s",
+            db_info["database_name"],
+            db_info["schema_name"],
+            db_info["database_user"],
+        )
+
+        errors = []
+
+        # Execute each SQL statement independently
+        statements = [
+            statement.strip()
+            for statement in SCHEMA_SQL.split(";")
+            if statement.strip()
+        ]
+
+        for index, statement in enumerate(statements, start=1):
+            try:
+                with conn.transaction():
+                    conn.execute(statement)
+
+            except Exception as exc:
+                error_message = (
+                    f"Schema statement #{index} failed: {exc}"
+                )
+
+                errors.append(error_message)
+                logger.exception(error_message)
+
+        # Verify required tables
+        rows = conn.execute("""
+            SELECT table_name
+            FROM information_schema.tables
+            WHERE table_schema = 'public'
+              AND table_type = 'BASE TABLE'
+        """).fetchall()
+
+        existing_tables = {
+            row["table_name"] for row in rows
+        }
+
+        missing_tables = sorted(
+            REQUIRED_TABLES - existing_tables
+        )
+
+        if missing_tables:
+            logger.error(
+                "Missing required tables: %s",
+                ", ".join(missing_tables),
+            )
+
+            raise RuntimeError(
+                "Database schema initialization incomplete. "
+                f"Missing tables: {', '.join(missing_tables)}"
+            )
+
+        if errors:
+            logger.warning(
+                "%s SQL statement(s) failed, but all required "
+                "tables exist. Review the errors above.",
+                len(errors),
+            )
+
+    logger.info(
+        "Database schema initialization and verification completed."
+    )
+
+
+# ============================================================
+# DATABASE HEALTH CHECK
+# ============================================================
 
 def check_db_health() -> bool:
-    """Verifies database connectivity with SELECT 1."""
+    """Check whether the PostgreSQL database is reachable."""
+
     with get_db_connection() as conn:
-        result = conn.execute("SELECT 1 as alive").fetchone()
-        return bool(result and result.get("alive") == 1)
+        result = conn.execute(
+            "SELECT 1 AS alive"
+        ).fetchone()
+
+        return bool(
+            result and result.get("alive") == 1
+        )
