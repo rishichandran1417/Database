@@ -123,3 +123,35 @@ class PurchaseOrderResponse(BaseModel):
     lines: List[PurchaseOrderItemResponse] = Field(default_factory=list)  # frontend alias
 
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
+
+
+class PaginatedPurchaseOrderResponse(BaseModel):
+    items: List[PurchaseOrderResponse]
+    total: int
+    limit: int
+    offset: int
+    has_more: bool
+
+    model_config = ConfigDict(from_attributes=True, populate_by_name=True)
+
+
+class PurchaseOrderStatusBreakdown(BaseModel):
+    status: str
+    count: int
+    total_value: float
+
+
+class PurchaseOrderSummaryResponse(BaseModel):
+    total_orders: int
+    open_orders: int
+    draft_orders: int
+    ordered_orders: int
+    partially_received_orders: int
+    received_orders: int
+    cancelled_orders: int
+    overdue_orders: int
+    on_time_deliveries: int
+    on_time_delivery_rate: float
+    total_expenditure: float
+    open_orders_value: float
+    status_breakdown: List[PurchaseOrderStatusBreakdown] = Field(default_factory=list)

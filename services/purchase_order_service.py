@@ -3,18 +3,23 @@ Purchase Order Service handling multi-item PO creation, status transitions, and 
 """
 
 import logging
+import time
+import uuid
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from fastapi import HTTPException, status
 from psycopg import errors
 
 from database.connection import get_db_connection
 from schemas.purchase_order import (
+    PaginatedPurchaseOrderResponse,
     PurchaseOrderCreate,
     PurchaseOrderItemCreate,
     PurchaseOrderItemResponse,
     PurchaseOrderResponse,
+    PurchaseOrderStatusBreakdown,
     PurchaseOrderStatusUpdate,
+    PurchaseOrderSummaryResponse,
     PurchaseOrderUpdate,
 )
 
@@ -106,50 +111,259 @@ def build_po_response(po_row: dict, items: list) -> PurchaseOrderResponse:
     )
 
 
+PO_SORT_COLUMNS: Dict[str, str] = {
+    "po_id": "po.po_id",
+    "po_number": "po.po_number",
+    "po_date": "po.po_date",
+    "order_date": "po.po_date",
+    "expected_delivery_date": "po.expected_delivery_date",
+    "expected_date": "po.expected_delivery_date",
+    "actual_delivery_date": "po.actual_delivery_date",
+    "status": "po.status",
+    "total_order_value": "po.total_order_value",
+    "total_value": "po.total_order_value",
+    "vendor_name": "COALESCE(v.vendor_name, '')",
+    "supplier_name": "COALESCE(v.vendor_name, '')",
+}
+
+
+def _build_po_filters(
+    status_filter: Optional[str],
+    search: Optional[str],
+    vendor_id: Optional[int],
+    overdue_only: bool,
+) -> Tuple[str, List[Any]]:
+    clauses: List[str] = ["1=1"]
+    params: List[Any] = []
+
+    if status_filter and status_filter.strip():
+        st = status_filter.strip().lower()
+        if st == "overdue":
+            overdue_only = True
+        else:
+            clauses.append("LOWER(po.status) = LOWER(%s)")
+            params.append(status_filter.strip())
+
+    if overdue_only:
+        clauses.append(
+            "LOWER(po.status) NOT IN ('received', 'delivered', 'completed', 'cancelled') "
+            "AND po.expected_delivery_date IS NOT NULL AND po.expected_delivery_date < NOW()"
+        )
+
+    if vendor_id is not None:
+        clauses.append("po.vendor_id = %s")
+        params.append(vendor_id)
+
+    if search and search.strip():
+        pattern = f"%{search.strip()}%"
+        clauses.append(
+            "(po.po_number ILIKE %s OR COALESCE(v.vendor_name, '') ILIKE %s OR COALESCE(v.vendor_code, '') ILIKE %s)"
+        )
+        params.extend([pattern, pattern, pattern])
+
+    return " AND ".join(clauses), params
+
+
 class PurchaseOrderService:
     @staticmethod
-    def get_purchase_orders(status: Optional[str] = None) -> List[PurchaseOrderResponse]:
+    def get_purchase_orders(
+        limit: int = 25,
+        offset: int = 0,
+        status: Optional[str] = None,
+        search: Optional[str] = None,
+        vendor_id: Optional[int] = None,
+        overdue_only: bool = False,
+        sort_by: str = "po_id",
+        sort_order: str = "desc",
+        include_items: bool = True,
+        request_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        req_id = request_id or uuid.uuid4().hex[:12]
+        t_start = time.perf_counter()
+
+        sort_col = PO_SORT_COLUMNS.get(sort_by, "po.po_id")
+        direction = "ASC" if str(sort_order).lower() == "asc" else "DESC"
+        order_clause = f"{sort_col} {direction}" if sort_col == "po.po_id" else f"{sort_col} {direction}, po.po_id DESC"
+        where_sql, params = _build_po_filters(status, search, vendor_id, overdue_only)
+
+        query = f"""
+            SELECT 
+                po.po_id, po.po_id AS id, po.po_number, po.vendor_id, po.vendor_id AS supplier_id,
+                po.po_date, po.po_date AS order_date, po.expected_delivery_date, po.expected_delivery_date AS expected_date,
+                po.actual_delivery_date, po.actual_delivery_date AS received_date, po.status, po.payment_terms,
+                po.currency, po.total_order_value, po.total_order_value AS total_value, po.created_by,
+                v.vendor_name, v.vendor_name AS supplier_name,
+                COUNT(*) OVER() AS _total_count
+            FROM purchase_orders po
+            LEFT JOIN vendors v ON v.vendor_id = po.vendor_id
+            WHERE {where_sql}
+            ORDER BY {order_clause}
+            LIMIT %s OFFSET %s
+        """
+        query_params = [*params, limit, offset]
+
+        t_before_conn = time.perf_counter()
         with get_db_connection() as conn:
-            query = """
-                SELECT 
-                    po.po_id, po.po_id AS id, po.po_number, po.vendor_id, po.vendor_id AS supplier_id,
-                    po.po_date, po.po_date AS order_date, po.expected_delivery_date, po.expected_delivery_date AS expected_date,
-                    po.actual_delivery_date, po.actual_delivery_date AS received_date, po.status, po.payment_terms,
-                    po.currency, po.total_order_value, po.total_order_value AS total_value, po.created_by,
-                    v.vendor_name, v.vendor_name AS supplier_name
-                FROM purchase_orders po
-                LEFT JOIN vendors v ON v.vendor_id = po.vendor_id
-                WHERE 1=1
-            """
-            params = []
-            if status:
-                query += " AND LOWER(po.status) = LOWER(%s)"
-                params.append(status)
-            query += " ORDER BY po.po_id DESC"
+            t_after_conn = time.perf_counter()
+            conn_acquire_ms = (t_after_conn - t_before_conn) * 1000.0
 
-            orders = conn.execute(query, params).fetchall()
-            if not orders:
-                return []
+            t_before_sql = time.perf_counter()
+            orders = conn.execute(query, query_params).fetchall()
+            if orders:
+                total = int(orders[0]["_total_count"])
+            elif offset > 0:
+                count_row = conn.execute(
+                    f"""SELECT COUNT(*) AS total
+                        FROM purchase_orders po
+                        LEFT JOIN vendors v ON v.vendor_id = po.vendor_id
+                        WHERE {where_sql}""",
+                    params,
+                ).fetchone()
+                total = int(count_row["total"]) if count_row else 0
+            else:
+                total = 0
 
-            po_ids = [o["po_id"] for o in orders]
-            items_query = """
-                SELECT 
-                    poi.po_item_id, poi.po_item_id AS id, poi.po_id, poi.po_id AS purchase_order_id,
-                    poi.part_id, poi.ordered_quantity, poi.ordered_quantity AS quantity, poi.unit_price,
-                    poi.unit_price AS unit_cost, poi.discount_percentage, poi.tax_percentage, poi.line_total,
-                    poi.line_total AS total_cost, poi.received_quantity, poi.pending_quantity, poi.item_status,
-                    p.part_name, p.part_name AS name, p.part_number, p.part_number AS sku
-                FROM purchase_order_items poi
-                JOIN parts p ON p.part_id = poi.part_id
-                WHERE poi.po_id = ANY(%s)
-                ORDER BY poi.po_item_id ASC
-            """
-            all_items = conn.execute(items_query, (po_ids,)).fetchall()
-            items_map: dict[int, list] = {oid: [] for oid in po_ids}
-            for it in all_items:
-                items_map[it["po_id"]].append(dict(it))
+            items_map: Dict[int, list] = {o["po_id"]: [] for o in orders}
+            if orders and include_items:
+                po_ids = [o["po_id"] for o in orders]
+                items_query = """
+                    SELECT 
+                        poi.po_item_id, poi.po_item_id AS id, poi.po_id, poi.po_id AS purchase_order_id,
+                        poi.part_id, poi.ordered_quantity, poi.ordered_quantity AS quantity, poi.unit_price,
+                        poi.unit_price AS unit_cost, poi.discount_percentage, poi.tax_percentage, poi.line_total,
+                        poi.line_total AS total_cost, poi.received_quantity, poi.pending_quantity, poi.item_status,
+                        p.part_name, p.part_name AS name, p.part_number, p.part_number AS sku
+                    FROM purchase_order_items poi
+                    JOIN parts p ON p.part_id = poi.part_id
+                    WHERE poi.po_id = ANY(%s)
+                    ORDER BY poi.po_item_id ASC
+                """
+                all_items = conn.execute(items_query, (po_ids,)).fetchall()
+                for it in all_items:
+                    items_map[it["po_id"]].append(dict(it))
+            t_after_sql = time.perf_counter()
+            sql_exec_ms = (t_after_sql - t_before_sql) * 1000.0
 
-            return [build_po_response(dict(o), items_map[o["po_id"]]) for o in orders]
+        t_before_ser = time.perf_counter()
+        items = []
+        for o in orders:
+            row_dict = dict(o)
+            row_dict.pop("_total_count", None)
+            items.append(build_po_response(row_dict, items_map[o["po_id"]]))
+        t_after_ser = time.perf_counter()
+        serialize_ms = (t_after_ser - t_before_ser) * 1000.0
+        total_ms = (t_after_ser - t_start) * 1000.0
+
+        logger.info(
+            "purchase_orders.list request_id=%s total=%d returned=%d limit=%d offset=%d include_items=%s "
+            "conn_acquire_ms=%.2f sql_exec_ms=%.2f serialize_ms=%.2f total_ms=%.2f",
+            req_id,
+            total,
+            len(items),
+            limit,
+            offset,
+            include_items,
+            conn_acquire_ms,
+            sql_exec_ms,
+            serialize_ms,
+            total_ms,
+        )
+
+        return {
+            "items": items,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": (offset + len(items)) < total,
+        }
+
+    @staticmethod
+    def get_purchase_order_summary(request_id: Optional[str] = None) -> PurchaseOrderSummaryResponse:
+        req_id = request_id or uuid.uuid4().hex[:12]
+        t_start = time.perf_counter()
+
+        t_before_conn = time.perf_counter()
+        with get_db_connection() as conn:
+            t_after_conn = time.perf_counter()
+            conn_acquire_ms = (t_after_conn - t_before_conn) * 1000.0
+
+            t_before_sql = time.perf_counter()
+            stats = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_orders,
+                    COUNT(CASE WHEN LOWER(status) IN ('open', 'draft', 'ordered', 'partially received') THEN 1 END) AS open_orders,
+                    COUNT(CASE WHEN LOWER(status) = 'draft' THEN 1 END) AS draft_orders,
+                    COUNT(CASE WHEN LOWER(status) = 'ordered' THEN 1 END) AS ordered_orders,
+                    COUNT(CASE WHEN LOWER(status) = 'partially received' THEN 1 END) AS partially_received_orders,
+                    COUNT(CASE WHEN LOWER(status) IN ('received', 'delivered', 'completed') THEN 1 END) AS received_orders,
+                    COUNT(CASE WHEN LOWER(status) = 'cancelled' THEN 1 END) AS cancelled_orders,
+                    COUNT(CASE WHEN LOWER(status) NOT IN ('received', 'delivered', 'completed', 'cancelled')
+                                AND expected_delivery_date IS NOT NULL
+                                AND expected_delivery_date < NOW() THEN 1 END) AS overdue_orders,
+                    COUNT(CASE WHEN actual_delivery_date IS NOT NULL
+                                AND expected_delivery_date IS NOT NULL
+                                AND actual_delivery_date <= expected_delivery_date THEN 1 END) AS on_time_deliveries,
+                    COUNT(CASE WHEN actual_delivery_date IS NOT NULL
+                                AND expected_delivery_date IS NOT NULL THEN 1 END) AS with_actual_delivery,
+                    COALESCE(SUM(total_order_value), 0) AS total_expenditure,
+                    COALESCE(SUM(CASE WHEN LOWER(status) IN ('open', 'draft', 'ordered', 'partially received')
+                                      THEN total_order_value ELSE 0 END), 0) AS open_orders_value
+                FROM purchase_orders
+                """
+            ).fetchone()
+            breakdown_rows = conn.execute(
+                """
+                SELECT status, COUNT(*) AS count, COALESCE(SUM(total_order_value), 0) AS total_value
+                FROM purchase_orders
+                GROUP BY status
+                ORDER BY count DESC
+                """
+            ).fetchall()
+            t_after_sql = time.perf_counter()
+            sql_exec_ms = (t_after_sql - t_before_sql) * 1000.0
+
+        t_before_ser = time.perf_counter()
+        with_deliv = int(stats["with_actual_delivery"]) if stats else 0
+        on_time = int(stats["on_time_deliveries"]) if stats else 0
+        on_time_rate = round((on_time / with_deliv) * 100.0, 2) if with_deliv > 0 else 0.0
+
+        summary = PurchaseOrderSummaryResponse(
+            total_orders=int(stats["total_orders"]) if stats else 0,
+            open_orders=int(stats["open_orders"]) if stats else 0,
+            draft_orders=int(stats["draft_orders"]) if stats else 0,
+            ordered_orders=int(stats["ordered_orders"]) if stats else 0,
+            partially_received_orders=int(stats["partially_received_orders"]) if stats else 0,
+            received_orders=int(stats["received_orders"]) if stats else 0,
+            cancelled_orders=int(stats["cancelled_orders"]) if stats else 0,
+            overdue_orders=int(stats["overdue_orders"]) if stats else 0,
+            on_time_deliveries=on_time,
+            on_time_delivery_rate=on_time_rate,
+            total_expenditure=float(stats["total_expenditure"]) if stats else 0.0,
+            open_orders_value=float(stats["open_orders_value"]) if stats else 0.0,
+            status_breakdown=[
+                PurchaseOrderStatusBreakdown(
+                    status=r["status"],
+                    count=int(r["count"]),
+                    total_value=float(r["total_value"]),
+                )
+                for r in breakdown_rows
+            ],
+        )
+        t_after_ser = time.perf_counter()
+        serialize_ms = (t_after_ser - t_before_ser) * 1000.0
+        total_ms = (t_after_ser - t_start) * 1000.0
+
+        logger.info(
+            "purchase_orders.summary request_id=%s total_orders=%d conn_acquire_ms=%.2f sql_exec_ms=%.2f serialize_ms=%.2f total_ms=%.2f",
+            req_id,
+            summary.total_orders,
+            conn_acquire_ms,
+            sql_exec_ms,
+            serialize_ms,
+            total_ms,
+        )
+        return summary
 
     @staticmethod
     def get_purchase_order(id_or_number: str) -> PurchaseOrderResponse:
@@ -196,7 +410,7 @@ class PurchaseOrderService:
                 po_num = payload.po_number
                 if not po_num:
                     year = datetime.now().year
-                    seq_row = conn.execute("SELECT COUNT(*) + 1 AS count FROM purchase_orders").fetchone()
+                    seq_row = conn.execute("SELECT COALESCE(MAX(po_id), 0) + 1 AS count FROM purchase_orders").fetchone()
                     seq = seq_row["count"] if seq_row else 1
                     po_num = f"PO-{year}-{seq:04d}"
 

@@ -170,6 +170,9 @@ CREATE INDEX IF NOT EXISTS idx_inventory_part_id ON inventory(part_id);
 CREATE INDEX IF NOT EXISTS idx_demand_part_date ON demand_history(part_id, date);
 CREATE INDEX IF NOT EXISTS idx_forecasts_part_date ON forecasts(part_id, forecast_date);
 CREATE INDEX IF NOT EXISTS idx_purchase_orders_vendor_id ON purchase_orders(vendor_id);
+CREATE INDEX IF NOT EXISTS idx_purchase_orders_status ON purchase_orders(status);
+CREATE INDEX IF NOT EXISTS idx_purchase_orders_po_date ON purchase_orders(po_date DESC, po_id DESC);
+CREATE INDEX IF NOT EXISTS idx_purchase_orders_expected_delivery ON purchase_orders(expected_delivery_date);
 CREATE INDEX IF NOT EXISTS idx_po_items_po_id ON purchase_order_items(po_id);
 CREATE INDEX IF NOT EXISTS idx_purchase_order_items_part_id ON purchase_order_items(part_id);
 CREATE INDEX IF NOT EXISTS idx_inventory_transactions_part_date ON inventory_transactions(part_id, transaction_date DESC, id DESC);
@@ -205,7 +208,11 @@ def get_connection_pool() -> ConnectionPool:
                 max_idle=300.0,
                 max_lifetime=1800.0,
                 check=ConnectionPool.check_connection,
-                kwargs={"row_factory": dict_row, "autocommit": False, "connect_timeout": 10},
+                kwargs={
+                    "row_factory": dict_row,
+                    "autocommit": False,
+                    "connect_timeout": 10,
+                },
             )
     return _pool
 

@@ -95,9 +95,17 @@ def run_unit_tests():
             assert res.status_code == 200
             print(f"PASS: GET /api/v1/db/suppliers returns {len(res.json())} suppliers")
 
-            res = client.get("/api/v1/db/purchase-orders")
+            res = client.get("/api/v1/db/purchase-orders?limit=25&offset=0")
             assert res.status_code == 200
-            print(f"PASS: GET /api/v1/db/purchase-orders returns {len(res.json())} POs")
+            po_data = res.json()
+            assert len(po_data["items"]) == 25
+            assert po_data["total"] >= 20000
+            assert res.headers.get("X-Total-Count") == str(po_data["total"])
+            print(f"PASS: GET /api/v1/db/purchase-orders returns {len(po_data['items'])} of {po_data['total']} POs")
+
+            res_po_sum = client.get("/api/v1/db/purchase-orders/summary")
+            assert res_po_sum.status_code == 200
+            print(f"PASS: GET /api/v1/db/purchase-orders/summary returns KPIs for {res_po_sum.json()['total_orders']} POs")
 
             res = client.get("/api/v1/db/forecast/1")
             assert res.status_code == 200

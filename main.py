@@ -119,8 +119,8 @@ def get_ai_analytics_context():
             po_stats = conn.execute(
                 """SELECT 
                     COUNT(*) AS total_pos,
-                    COUNT(CASE WHEN LOWER(status) IN ('draft', 'ordered') THEN 1 END) AS open_pos,
-                    COALESCE(SUM(CASE WHEN LOWER(status) IN ('draft', 'ordered') THEN total_order_value ELSE 0 END), 0) AS open_po_value
+                    COUNT(CASE WHEN LOWER(status) IN ('open', 'draft', 'ordered', 'partially received') THEN 1 END) AS open_pos,
+                    COALESCE(SUM(CASE WHEN LOWER(status) IN ('open', 'draft', 'ordered', 'partially received') THEN total_order_value ELSE 0 END), 0) AS open_po_value
                    FROM purchase_orders"""
             ).fetchone()
 
@@ -248,8 +248,33 @@ def root_vendors():
 
 
 @app.get("/purchase-orders", include_in_schema=False)
-def root_purchase_orders():
-    return PurchaseOrderService.get_purchase_orders()
+def root_purchase_orders(
+    request: Request,
+    response: Response,
+    limit: int = Query(25, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    status: Optional[str] = None,
+    search: Optional[str] = None,
+    vendor_id: Optional[int] = None,
+    overdue_only: bool = False,
+    sort_by: str = Query("po_id"),
+    sort_order: str = Query("desc"),
+    include_items: bool = True,
+):
+    from api.purchase_orders import get_purchase_orders
+    return get_purchase_orders(
+        request=request,
+        response=response,
+        limit=limit,
+        offset=offset,
+        status=status,
+        search=search,
+        vendor_id=vendor_id,
+        overdue_only=overdue_only,
+        sort_by=sort_by,
+        sort_order=sort_order,
+        include_items=include_items,
+    )
 
 
 @app.get("/procurement-recommendations", include_in_schema=False)
