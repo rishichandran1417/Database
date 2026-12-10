@@ -1,6 +1,8 @@
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+SourcingMode = Literal["production", "prefer_verified", "include_demo"]
 
 
 class VendorBase(BaseModel):
@@ -113,6 +115,21 @@ class VendorResponse(VendorBase):
     id: int  # frontend alias
     vendor_since: Optional[datetime] = None
     created_at: Optional[datetime] = None  # frontend alias
+    default_lead_time_days: Optional[int] = None
+    lead_time_days: Optional[int] = None
+    avgLeadTimeDays: Optional[int] = None
+    rating: Optional[float] = None
+    on_time_delivery_rate: Optional[float] = None
+    quality_rating: Optional[float] = None
+    supplier_type: str = "synthetic"
+    is_synthetic: bool = True
+    verification_status: str = "synthetic_demo"
+    performance_status: str = "synthetic_historical_po_based"
+    quality_inspection_status: str = "unavailable"
+    historical_po_count: int = 0
+    historical_on_time_delivery_rate: Optional[float] = None
+    has_verified_offers: bool = False
+    performance_note: Optional[str] = None
 
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
 
@@ -164,5 +181,9 @@ class SupplierPartResponse(BaseModel):
     vendor_unit_cost: Optional[float] = None
     lead_time_days: int
     minimum_order_quantity: int
+    is_synthetic: bool = True
+    verification_status: str = "synthetic_demo"
+    offer_eligible: bool = True
+    offer_source: str = "historical_po_synthetic"
 
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)

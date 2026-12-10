@@ -14,25 +14,31 @@ from schemas.procurement import (
     ProcurementRecommendationCreate,
     ProcurementRecommendationBatchCreate,
     ProcurementRecommendationResponse,
+    SourcingMode,
 )
 
 router = APIRouter(tags=["Procurement Optimization"])
 
 
 @router.get("/procurement/optimization-input", response_model=PuLPOptimizationInputResponse)
-def get_pulp_optimization_input():
-    return ProcurementService.get_pulp_optimization_input()
+def get_pulp_optimization_input(
+    sourcing_mode: SourcingMode = Query("include_demo", description="Supplier sourcing mode: production, prefer_verified, or include_demo"),
+):
+    return ProcurementService.get_pulp_optimization_input(sourcing_mode=sourcing_mode)
 
 
 @router.post("/procurement/optimize")
 @router.get("/procurement/optimize")
-def optimize_procurement(request: Optional[ProcurementOptimizationRequest] = None):
+def optimize_procurement(
+    request: Optional[ProcurementOptimizationRequest] = None,
+    sourcing_mode: Optional[SourcingMode] = Query(None, description="Override sourcing mode: production, prefer_verified, or include_demo"),
+):
     """
     Executes PuLP mixed-integer linear programming optimization.
     Considers current stock, safety stock, reorder point, supplier MOQ, lead times, and demand forecast.
-    Returns recommended purchase order quantities.
+    Applies supplier sourcing mode eligibility before optimization.
     """
-    return ProcurementService.optimize_procurement(request)
+    return ProcurementService.optimize_procurement(request=request, sourcing_mode=sourcing_mode)
 
 
 @router.get("/procurement-recommendations", response_model=List[ProcurementRecommendationResponse])

@@ -3,11 +3,13 @@ Suppliers & Vendors API Router.
 """
 
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from psycopg import errors
 
 from utils.validation import verify_api_key
+from services.supplier_service import classify_vendor, enrich_vendor_dict, fetch_vendor_po_stats
 from schemas.supplier import (
+    SourcingMode,
     SupplierCreate,
     SupplierPartCreate,
     SupplierPartResponse,
@@ -22,37 +24,18 @@ from database.connection import get_db_connection
 router = APIRouter(tags=["Vendors & Suppliers"])
 
 
-def build_vendor_dict(r: dict) -> dict:
-    item = dict(r)
-    vid = item["vendor_id"]
-    vcode = item["vendor_code"]
-    vname = item["vendor_name"]
-    email = item.get("contact_email")
-    phone = item.get("contact_phone")
-    cat = item.get("vendor_category")
-    lead_time = item.get("default_lead_time_days", 7)
-    stat = item.get("active_status", "Active")
-    since = item.get("vendor_since")
-
-    item["id"] = vid
-    item["supplier_code"] = vcode
-    item["supplier_name"] = vname
-    item["name"] = vname
-    item["email"] = email
-    item["contactEmail"] = email
-    item["phone"] = phone
-    item["contactPhone"] = phone
-    item["category"] = cat
-    item["lead_time_days"] = lead_time
-    item["avgLeadTimeDays"] = lead_time
-    item["status"] = stat
-    item["created_at"] = since
-    return item
+def build_vendor_dict(r: dict, po_stats_map: Optional[dict] = None) -> dict:
+    return enrich_vendor_dict(r, po_stats_map)
 
 
 @router.get("/vendors", response_model=List[VendorResponse])
 @router.get("/suppliers", response_model=List[SupplierResponse])
-def get_vendors(status: Optional[str] = None, category: Optional[str] = None):
+def get_vendors(
+    status: Optional[str] = None,
+    category: Optional[str] = None,
+    include_synthetic: bool = Query(True, description="Include synthetic simulation suppliers (VND*)"),
+    supplier_type: Optional[str] = Query(None, description="Filter by supplier_type: synthetic, oem, registered"),
+):
     query = "SELECT * FROM vendors WHERE 1=1"
     params = []
     if status:
@@ -65,7 +48,14 @@ def get_vendors(status: Optional[str] = None, category: Optional[str] = None):
 
     with get_db_connection() as conn:
         rows = conn.execute(query, params).fetchall()
-        return [build_vendor_dict(dict(r)) for r in rows]
+        po_stats_map = fetch_vendor_po_stats(conn)
+        enriched = [build_vendor_dict(dict(r), po_stats_map) for r in rows]
+        if not include_synthetic:
+            enriched = [v for v in enriched if not v["is_synthetic"]]
+        if supplier_type:
+            st_lower = supplier_type.strip().lower()
+            enriched = [v for v in enriched if v["supplier_type"] == st_lower]
+        return enriched
 
 
 @router.get("/vendors/{vendor_id}", response_model=VendorResponse)
@@ -75,7 +65,8 @@ def get_vendor_by_id(vendor_id: int):
         vendor = conn.execute("SELECT * FROM vendors WHERE vendor_id = %s", (vendor_id,)).fetchone()
         if not vendor:
             raise HTTPException(status_code=404, detail=f"Vendor with id {vendor_id} not found.")
-        return build_vendor_dict(dict(vendor))
+        po_stats_map = fetch_vendor_po_stats(conn)
+        return build_vendor_dict(dict(vendor), po_stats_map)
 
 
 @router.post("/vendors", response_model=VendorResponse, status_code=201, dependencies=[Depends(verify_api_key)])
@@ -180,7 +171,12 @@ def delete_vendor(vendor_id: int):
 
 @router.get("/vendor-parts", response_model=List[SupplierPartResponse])
 @router.get("/supplier-parts", response_model=List[SupplierPartResponse])
-def get_supplier_parts(supplier_id: Optional[int] = None, vendor_id: Optional[int] = None, part_id: Optional[int] = None):
+def get_supplier_parts(
+    supplier_id: Optional[int] = None,
+    vendor_id: Optional[int] = None,
+    part_id: Optional[int] = None,
+    sourcing_mode: SourcingMode = Query("include_demo", description="Sourcing mode: production, prefer_verified, or include_demo"),
+):
     target_vid = vendor_id or supplier_id
     with get_db_connection() as conn:
         query = """
@@ -216,7 +212,18 @@ def get_supplier_parts(supplier_id: Optional[int] = None, vendor_id: Optional[in
         query += " ORDER BY poi.part_id, po.vendor_id, po.po_date DESC NULLS LAST"
 
         rows = conn.execute(query, params).fetchall()
-        return [dict(r) for r in rows]
+        results = []
+        for r in rows:
+            item = dict(r)
+            _, is_synth, ver_status = classify_vendor(item.get("vendor_code"), item.get("vendor_name"))
+            if sourcing_mode == "production" and is_synth:
+                continue
+            item["is_synthetic"] = is_synth
+            item["verification_status"] = ver_status
+            item["offer_eligible"] = not is_synth if sourcing_mode == "production" else True
+            item["offer_source"] = "historical_po_synthetic" if is_synth else "historical_po_verified"
+            results.append(item)
+        return results
 
 
 @router.post("/vendor-parts", response_model=SupplierPartResponse, status_code=201, dependencies=[Depends(verify_api_key)])

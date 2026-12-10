@@ -156,6 +156,7 @@ SELECT_PULP_OPTIMIZATION_INPUT = """
         COALESCE(latest_fc.forecast_quantity, 15.0) AS forecast_demand,
         latest_po.vendor_id,
         latest_po.vendor_id AS supplier_id,
+        v.vendor_code,
         v.vendor_name,
         v.vendor_name AS supplier_name,
         COALESCE(latest_po.unit_price, p.standard_cost, 0.0) AS supplier_unit_cost,

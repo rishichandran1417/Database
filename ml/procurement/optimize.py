@@ -67,8 +67,19 @@ def run_procurement_optimization(
 
     solver_status = "Fallback-Heuristic"
     try:
-        problem.solve()
-        if problem.status in (pulp.LpStatusOptimal, 1):
+        try:
+            solve_ret = problem.solve()
+        except Exception:
+            available = pulp.listSolvers(onlyAvailable=True)
+            if available:
+                solve_ret = problem.solve(pulp.getSolver(available[0], msg=False))
+            else:
+                raise
+        raw_status = getattr(solve_ret, "status", None)
+        if raw_status is None:
+            raw_status = getattr(problem, "status", solve_ret)
+        optimal_code = getattr(pulp, "LpStatusOptimal", 1)
+        if raw_status in (optimal_code, 1) or getattr(solve_ret, "is_optimal", lambda: False)():
             solver_status = "Optimal"
             logger.info("PuLP optimization solver completed successfully (Optimal).")
     except Exception as e:
@@ -98,8 +109,8 @@ def run_procurement_optimization(
             except Exception:
                 v_val = None
 
-        if v_val is not None and v_val > 0:
-            rec_qty = int(round(v_val))
+        if solver_status == "Optimal":
+            rec_qty = int(round(v_val)) if (v_val is not None and v_val > 0) else 0
         else:
             # Fallback optimization calculation if LP solver is not optimal or unassigned
             if curr_inv <= safety:
@@ -146,6 +157,10 @@ def run_procurement_optimization(
                 "total_cost": cost_for_item,
                 "supplier_id": item.get("supplier_id") or item.get("vendor_id"),
                 "supplier_name": item.get("supplier_name") or item.get("vendor_name") or "Primary Supplier",
+                "supplier_type": item.get("supplier_type"),
+                "is_synthetic": item.get("is_synthetic"),
+                "verification_status": item.get("verification_status"),
+                "offer_source": item.get("offer_source"),
                 "lead_time_days": int(item.get("lead_time_days", 7)),
                 "minimum_order_quantity": moq,
                 "priority": priority,
@@ -157,6 +172,7 @@ def run_procurement_optimization(
     return {
         "status": "optimal" if solver_status == "Optimal" else "evaluated",
         "optimization_engine": "PuLP Mixed-Integer Linear Programming",
+        "solver_status": solver_status,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "total_parts_analyzed": len(parts_input),
         "total_parts_to_order": total_parts_to_order,

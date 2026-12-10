@@ -9,7 +9,9 @@ from fastapi import HTTPException
 
 from database.connection import get_db_connection
 from database.queries import SELECT_PULP_OPTIMIZATION_INPUT
+from services.supplier_service import classify_vendor
 from schemas.procurement import (
+    ExcludedSupplierInfo,
     PuLPOptimizationInputItem,
     PuLPOptimizationInputResponse,
     ProcurementOptimizationRequest,
@@ -17,6 +19,7 @@ from schemas.procurement import (
     ProcurementRecommendationCreate,
     ProcurementRecommendationBatchCreate,
     ProcurementRecommendationResponse,
+    SourcingMode,
 )
 from ml.procurement.optimize import run_procurement_optimization
 
@@ -26,15 +29,107 @@ DEPOT_NAME = "KSRTC Central Stores"
 
 class ProcurementService:
     @staticmethod
-    def get_pulp_optimization_input() -> PuLPOptimizationInputResponse:
+    def get_pulp_optimization_input(sourcing_mode: SourcingMode = "include_demo") -> PuLPOptimizationInputResponse:
         try:
             with get_db_connection() as conn:
                 rows = conn.execute(SELECT_PULP_OPTIMIZATION_INPUT).fetchall()
-                items = [PuLPOptimizationInputItem(**dict(r)) for r in rows]
+                vendor_rows = conn.execute(
+                    "SELECT vendor_id, vendor_code, vendor_name FROM vendors ORDER BY vendor_id"
+                ).fetchall()
+
+                all_items: List[PuLPOptimizationInputItem] = []
+                verified_count = 0
+                synthetic_count = 0
+
+                for r in rows:
+                    row_d = dict(r)
+                    sup_type, is_synth, ver_status = classify_vendor(
+                        row_d.get("vendor_code"), row_d.get("vendor_name")
+                    )
+                    if is_synth:
+                        synthetic_count += 1
+                    else:
+                        verified_count += 1
+
+                    if sourcing_mode == "production" and is_synth:
+                        offer_eligible = False
+                        offer_source = "excluded_synthetic"
+                    elif is_synth:
+                        offer_eligible = True
+                        offer_source = "synthetic_fallback" if sourcing_mode == "prefer_verified" else "historical_po_synthetic"
+                    else:
+                        offer_eligible = True
+                        offer_source = "verified_offer"
+
+                    row_d["supplier_type"] = sup_type
+                    row_d["is_synthetic"] = is_synth
+                    row_d["verification_status"] = ver_status
+                    row_d["offer_eligible"] = offer_eligible
+                    row_d["offer_source"] = offer_source
+                    all_items.append(PuLPOptimizationInputItem(**row_d))
+
+                excluded_suppliers: List[ExcludedSupplierInfo] = []
+                oem_no_offers_count = 0
+                synth_excluded_count = 0
+                for vr in vendor_rows:
+                    st, is_s, _ = classify_vendor(vr.get("vendor_code"), vr.get("vendor_name"))
+                    if st == "oem":
+                        oem_no_offers_count += 1
+                        excluded_suppliers.append(
+                            ExcludedSupplierInfo(
+                                vendor_id=int(vr["vendor_id"]),
+                                vendor_code=vr.get("vendor_code"),
+                                vendor_name=vr["vendor_name"],
+                                supplier_type=st,
+                                is_synthetic=is_s,
+                                exclusion_reason="no_verified_supplier_part_offers",
+                            )
+                        )
+                    elif sourcing_mode == "production" and is_s:
+                        synth_excluded_count += 1
+                        excluded_suppliers.append(
+                            ExcludedSupplierInfo(
+                                vendor_id=int(vr["vendor_id"]),
+                                vendor_code=vr.get("vendor_code"),
+                                vendor_name=vr["vendor_name"],
+                                supplier_type=st,
+                                is_synthetic=is_s,
+                                exclusion_reason="synthetic_supplier_excluded_in_production_mode",
+                            )
+                        )
+
+                warnings: List[str] = []
+                if sourcing_mode == "production":
+                    eligible_items = [it for it in all_items if it.offer_eligible]
+                    if not eligible_items:
+                        warnings.append(
+                            f"Production mode active: {synth_excluded_count} synthetic suppliers were excluded and "
+                            f"{oem_no_offers_count} registered OEM suppliers have 0 verified supplier-part offers. "
+                            "No verified offers are available for optimization."
+                        )
+                else:
+                    eligible_items = all_items
+                    if sourcing_mode == "prefer_verified" and verified_count == 0 and synthetic_count > 0:
+                        warnings.append(
+                            f"prefer_verified fallback active: 0 verified OEM offers exist ({oem_no_offers_count} OEMs have no registered offers); "
+                            f"falling back to {synthetic_count} historical synthetic supplier-part offers."
+                        )
+                    elif sourcing_mode == "include_demo" and synthetic_count > 0:
+                        warnings.append(
+                            f"Simulation mode (include_demo): {synthetic_count} parts use synthetic suppliers; "
+                            f"{oem_no_offers_count} registered OEM suppliers have no registered offers."
+                        )
+
                 return PuLPOptimizationInputResponse(
                     depot=DEPOT_NAME,
                     generated_at=datetime.now(timezone.utc),
-                    items=items,
+                    sourcing_mode=sourcing_mode,
+                    verified_offers_count=verified_count,
+                    synthetic_offers_count=synthetic_count,
+                    excluded_suppliers_count=len(excluded_suppliers),
+                    excluded_suppliers=excluded_suppliers,
+                    warnings=warnings,
+                    items=eligible_items,
                 )
         except Exception as e:
             logger.warning(f"Could not fetch PuLP optimization input from DB ({e}); using offline baseline input.")
@@ -58,17 +153,25 @@ class ProcurementService:
             return PuLPOptimizationInputResponse(
                 depot=DEPOT_NAME,
                 generated_at=datetime.now(timezone.utc),
-                items=items,
+                sourcing_mode=sourcing_mode,
+                verified_offers_count=0,
+                synthetic_offers_count=len(items),
+                items=items if sourcing_mode != "production" else [],
+                warnings=["Database unavailable; offline fallback input used."],
             )
 
-
     @staticmethod
-    def optimize_procurement(request: Optional[ProcurementOptimizationRequest] = None) -> Dict[str, Any]:
+    def optimize_procurement(
+        request: Optional[ProcurementOptimizationRequest] = None,
+        sourcing_mode: Optional[SourcingMode] = None,
+    ) -> Dict[str, Any]:
         """
-        Executes PuLP linear programming optimization across catalog items.
+        Executes PuLP linear programming optimization across eligible catalog items.
+        Applies supplier sourcing mode eligibility before optimization.
         Stores generated recommendations in DB for historical tracking.
         """
-        inp = ProcurementService.get_pulp_optimization_input()
+        effective_mode: SourcingMode = sourcing_mode or (request.sourcing_mode if request else "include_demo")
+        inp = ProcurementService.get_pulp_optimization_input(sourcing_mode=effective_mode)
         parts_list = [item.model_dump() for item in inp.items]
 
         budget = request.total_budget if request else None
@@ -76,7 +179,37 @@ class ProcurementService:
             filter_set = set(request.parts_filter)
             parts_list = [p for p in parts_list if p["part_id"] in filter_set]
 
+        total_catalog_parts = inp.verified_offers_count + inp.synthetic_offers_count
+        eligible_count = len(parts_list)
+        excluded_parts_count = max(0, total_catalog_parts - eligible_count) if not (request and request.parts_filter) else 0
+
+        if effective_mode == "production" and not parts_list:
+            return {
+                "status": "no_verified_offers",
+                "optimization_engine": "PuLP Mixed-Integer Linear Programming",
+                "solver_status": "Not-Run-No-Verified-Offers",
+                "sourcing_mode": effective_mode,
+                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "total_parts_analyzed": total_catalog_parts,
+                "eligible_parts_count": 0,
+                "excluded_parts_count": total_catalog_parts,
+                "total_parts_to_order": 0,
+                "total_recommended_spend": 0.0,
+                "budget_cap": budget,
+                "budget_utilization_pct": 0.0 if (budget is not None and budget > 0) else None,
+                "excluded_suppliers": [s.model_dump() for s in inp.excluded_suppliers],
+                "warnings": inp.warnings,
+                "recommendations": [],
+            }
+
         opt_result = run_procurement_optimization(parts_list, total_budget=budget)
+        spend = float(opt_result.get("total_recommended_spend", 0.0))
+        opt_result["sourcing_mode"] = effective_mode
+        opt_result["eligible_parts_count"] = eligible_count
+        opt_result["excluded_parts_count"] = excluded_parts_count
+        opt_result["budget_utilization_pct"] = round((spend / budget) * 100.0, 2) if (budget is not None and budget > 0) else None
+        opt_result["excluded_suppliers"] = [s.model_dump() for s in inp.excluded_suppliers]
+        opt_result["warnings"] = inp.warnings
 
         # Automatically store recommendations in DB for persistence
         if opt_result.get("recommendations"):

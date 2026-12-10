@@ -2,6 +2,8 @@ from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
+SourcingMode = Literal["production", "prefer_verified", "include_demo"]
+
 
 class ProcurementRecommendationCreate(BaseModel):
     part_id: int
@@ -56,18 +58,39 @@ class PuLPOptimizationInputItem(BaseModel):
     forecast_demand: float
     vendor_id: Optional[int] = None
     supplier_id: Optional[int] = None
+    vendor_code: Optional[str] = None
     vendor_name: Optional[str] = None
     supplier_name: Optional[str] = None
     supplier_unit_cost: float
     lead_time_days: int
     minimum_order_quantity: int
+    supplier_type: str = "synthetic"
+    is_synthetic: bool = True
+    verification_status: str = "synthetic_demo"
+    offer_source: str = "historical_po_synthetic"
+    offer_eligible: bool = True
 
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
+
+
+class ExcludedSupplierInfo(BaseModel):
+    vendor_id: int
+    vendor_code: Optional[str] = None
+    vendor_name: str
+    supplier_type: str
+    is_synthetic: bool
+    exclusion_reason: str
 
 
 class PuLPOptimizationInputResponse(BaseModel):
     depot: str
     generated_at: datetime
+    sourcing_mode: SourcingMode = "include_demo"
+    verified_offers_count: int = 0
+    synthetic_offers_count: int = 0
+    excluded_suppliers_count: int = 0
+    excluded_suppliers: List[ExcludedSupplierInfo] = Field(default_factory=list)
+    warnings: List[str] = Field(default_factory=list)
     items: List[PuLPOptimizationInputItem]
 
 
@@ -75,6 +98,7 @@ class ProcurementOptimizationRequest(BaseModel):
     total_budget: Optional[float] = Field(None, ge=0.0, description="Optional total procurement budget cap in INR")
     parts_filter: Optional[List[int]] = Field(None, description="Optional list of specific part_ids to optimize")
     target_service_level: Optional[float] = Field(0.95, ge=0.5, le=1.0)
+    sourcing_mode: SourcingMode = Field("include_demo", description="Supplier sourcing mode: production, prefer_verified, or include_demo")
 
 
 class OptimizedOrderItem(BaseModel):
@@ -92,6 +116,10 @@ class OptimizedOrderItem(BaseModel):
     total_cost: float
     supplier_id: Optional[int] = None
     supplier_name: Optional[str] = None
+    supplier_type: Optional[str] = None
+    is_synthetic: Optional[bool] = None
+    verification_status: Optional[str] = None
+    offer_source: Optional[str] = None
     lead_time_days: int
     minimum_order_quantity: int
     priority: str
@@ -101,9 +129,16 @@ class OptimizedOrderItem(BaseModel):
 class ProcurementOptimizationResponse(BaseModel):
     status: str = "optimal"
     optimization_engine: str = "PuLP Linear Programming"
+    solver_status: Optional[str] = None
+    sourcing_mode: SourcingMode = "include_demo"
     generated_at: str
     total_parts_analyzed: int
+    eligible_parts_count: int = 0
+    excluded_parts_count: int = 0
     total_parts_to_order: int
     total_recommended_spend: float
     budget_cap: Optional[float] = None
+    budget_utilization_pct: Optional[float] = None
+    excluded_suppliers: List[ExcludedSupplierInfo] = Field(default_factory=list)
+    warnings: List[str] = Field(default_factory=list)
     recommendations: List[OptimizedOrderItem]
