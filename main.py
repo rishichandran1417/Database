@@ -15,6 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from database import check_db_health, close_connection_pool, get_db_connection, init_db
+from database.connection import get_table_columns
 from schemas.inventory import HealthResponse
 from utils.logging import logger
 from utils.validation import verify_api_key
@@ -116,11 +117,14 @@ def get_ai_analytics_context():
                    LEFT JOIN inventory i ON i.part_id = p.part_id"""
             ).fetchone()
 
+            po_cols = get_table_columns(conn, "purchase_orders")
+            po_status_col = "po_status" if "po_status" in po_cols else "status"
+            po_val_col = "total_po_value_inr" if "total_po_value_inr" in po_cols else "total_order_value"
             po_stats = conn.execute(
-                """SELECT 
+                f"""SELECT 
                     COUNT(*) AS total_pos,
-                    COUNT(CASE WHEN LOWER(status) IN ('open', 'draft', 'ordered', 'partially received') THEN 1 END) AS open_pos,
-                    COALESCE(SUM(CASE WHEN LOWER(status) IN ('open', 'draft', 'ordered', 'partially received') THEN total_order_value ELSE 0 END), 0) AS open_po_value
+                    COUNT(CASE WHEN LOWER({po_status_col}) IN ('open', 'draft', 'ordered', 'partially received', 'pending', 'in transit') THEN 1 END) AS open_pos,
+                    COALESCE(SUM(CASE WHEN LOWER({po_status_col}) IN ('open', 'draft', 'ordered', 'partially received', 'pending', 'in transit') THEN {po_val_col} ELSE 0 END), 0) AS open_po_value
                    FROM purchase_orders"""
             ).fetchone()
 
@@ -292,6 +296,11 @@ def root_forecast_predict(payload: dict):
     part_id = int(payload.get("part_id", 1))
     horizon = int(payload.get("forecast_horizon", 30))
     return ForecastingService.generate_part_forecast(part_id, horizon)
+
+
+@app.get("/forecast/batch-summary", include_in_schema=False)
+def root_forecast_batch_summary(days: int = 30):
+    return ForecastingService.get_batch_forecast_summary(days=days)
 
 
 @app.get("/forecast/{part_id}", include_in_schema=False)

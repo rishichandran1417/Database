@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any, Literal, Optional
+from typing import Any, Literal, Optional, Union
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 SourcingMode = Literal["production", "prefer_verified", "include_demo"]
@@ -111,8 +111,8 @@ class VendorUpdate(BaseModel):
 
 
 class VendorResponse(VendorBase):
-    vendor_id: int
-    id: int  # frontend alias
+    vendor_id: Union[int, str]
+    id: Union[int, str]  # frontend alias
     vendor_since: Optional[datetime] = None
     created_at: Optional[datetime] = None  # frontend alias
     default_lead_time_days: Optional[int] = None
@@ -166,9 +166,9 @@ class SupplierPartCreate(BaseModel):
 
 
 class SupplierPartResponse(BaseModel):
-    id: int
-    vendor_id: int
-    supplier_id: int
+    id: Union[int, str]
+    vendor_id: Union[int, str]
+    supplier_id: Union[int, str]
     vendor_name: Optional[str] = None
     supplier_name: Optional[str] = None
     vendor_code: Optional[str] = None

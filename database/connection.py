@@ -262,3 +262,24 @@ def check_db_health() -> bool:
     with get_db_connection() as conn:
         result = conn.execute("SELECT 1 as alive").fetchone()
         return bool(result and result.get("alive") == 1)
+
+
+_table_columns_cache: dict[str, frozenset[str]] = {}
+_table_columns_lock = threading.Lock()
+
+
+def get_table_columns(conn: psycopg.Connection, table_name: str) -> frozenset[str]:
+    """Returns cached column names for a public table to keep SQL compatible across schemas."""
+    if table_name in _table_columns_cache:
+        return _table_columns_cache[table_name]
+
+    rows = conn.execute(
+        """SELECT column_name
+           FROM information_schema.columns
+           WHERE table_schema = 'public' AND table_name = %s""",
+        (table_name,),
+    ).fetchall()
+    cols = frozenset(r["column_name"] for r in rows)
+    with _table_columns_lock:
+        _table_columns_cache[table_name] = cols
+    return cols

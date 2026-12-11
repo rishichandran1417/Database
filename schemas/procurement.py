@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Union
 from pydantic import BaseModel, ConfigDict, Field
 
 SourcingMode = Literal["production", "prefer_verified", "include_demo"]
@@ -56,8 +56,8 @@ class PuLPOptimizationInputItem(BaseModel):
     safety_stock: int
     max_stock: int
     forecast_demand: float
-    vendor_id: Optional[int] = None
-    supplier_id: Optional[int] = None
+    vendor_id: Optional[Union[int, str]] = None
+    supplier_id: Optional[Union[int, str]] = None
     vendor_code: Optional[str] = None
     vendor_name: Optional[str] = None
     supplier_name: Optional[str] = None
@@ -74,7 +74,7 @@ class PuLPOptimizationInputItem(BaseModel):
 
 
 class ExcludedSupplierInfo(BaseModel):
-    vendor_id: int
+    vendor_id: Union[int, str]
     vendor_code: Optional[str] = None
     vendor_name: str
     supplier_type: str
@@ -114,7 +114,7 @@ class OptimizedOrderItem(BaseModel):
     recommended_order_quantity: int
     unit_cost: float
     total_cost: float
-    supplier_id: Optional[int] = None
+    supplier_id: Optional[Union[int, str]] = None
     supplier_name: Optional[str] = None
     supplier_type: Optional[str] = None
     is_synthetic: Optional[bool] = None

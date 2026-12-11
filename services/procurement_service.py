@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from typing import List, Optional, Dict, Any
 from fastapi import HTTPException
 
-from database.connection import get_db_connection
+from database.connection import get_db_connection, get_table_columns
 from database.queries import SELECT_PULP_OPTIMIZATION_INPUT
 from services.supplier_service import classify_vendor
 from schemas.procurement import (
@@ -32,9 +32,50 @@ class ProcurementService:
     def get_pulp_optimization_input(sourcing_mode: SourcingMode = "include_demo") -> PuLPOptimizationInputResponse:
         try:
             with get_db_connection() as conn:
-                rows = conn.execute(SELECT_PULP_OPTIMIZATION_INPUT).fetchall()
+                po_cols = get_table_columns(conn, "purchase_orders")
+                v_cols = get_table_columns(conn, "vendors")
+                if "po_id" in po_cols and "vendor_code" in v_cols:
+                    rows = conn.execute(SELECT_PULP_OPTIMIZATION_INPUT).fetchall()
+                else:
+                    lt_expr = "COALESCE(p.lead_time_days, v.standard_lead_time_days, 7)" if "standard_lead_time_days" in v_cols else "COALESCE(p.lead_time_days, 7)"
+                    rows = conn.execute(
+                        f"""
+                        SELECT 
+                            p.part_id, p.part_number, p.part_number AS sku,
+                            p.part_name, p.part_name AS name, p.category,
+                            COALESCE(p.criticality, 'Essential') AS criticality,
+                            COALESCE(i.current_stock, 0) AS current_inventory,
+                            COALESCE(i.reorder_point, p.reorder_point, 10) AS reorder_point,
+                            COALESCE(i.safety_stock, p.safety_stock, 5) AS safety_stock,
+                            COALESCE(i.maximum_stock, 50) AS max_stock,
+                            COALESCE(latest_fc.forecast_quantity, 15.0) AS forecast_demand,
+                            latest_po.vendor_id,
+                            latest_po.vendor_id AS supplier_id,
+                            CAST(latest_po.vendor_id AS TEXT) AS vendor_code,
+                            COALESCE(v.vendor_name, latest_po.vendor_name) AS vendor_name,
+                            COALESCE(v.vendor_name, latest_po.vendor_name) AS supplier_name,
+                            COALESCE(latest_po.unit_price_inr, p.standard_cost, 0.0) AS supplier_unit_cost,
+                            {lt_expr} AS lead_time_days,
+                            COALESCE(p.minimum_order_quantity, 1) AS minimum_order_quantity
+                        FROM parts p
+                        LEFT JOIN inventory i ON i.part_id = p.part_id
+                        LEFT JOIN LATERAL (
+                            SELECT forecast_quantity FROM forecasts f
+                            WHERE f.part_id = p.part_id ORDER BY forecast_date DESC LIMIT 1
+                        ) latest_fc ON true
+                        LEFT JOIN LATERAL (
+                            SELECT po.vendor_id, po.vendor_name, po.unit_price_inr
+                            FROM purchase_orders po
+                            WHERE po.part_id = p.part_id
+                            ORDER BY po.po_date DESC NULLS LAST, po.po_number DESC
+                            LIMIT 1
+                        ) latest_po ON true
+                        LEFT JOIN vendors v ON CAST(v.vendor_id AS TEXT) = CAST(latest_po.vendor_id AS TEXT)
+                        ORDER BY p.part_name ASC
+                        """
+                    ).fetchall()
                 vendor_rows = conn.execute(
-                    "SELECT vendor_id, vendor_code, vendor_name FROM vendors ORDER BY vendor_id"
+                    "SELECT * FROM vendors ORDER BY vendor_id"
                 ).fetchall()
 
                 all_items: List[PuLPOptimizationInputItem] = []
@@ -72,13 +113,14 @@ class ProcurementService:
                 oem_no_offers_count = 0
                 synth_excluded_count = 0
                 for vr in vendor_rows:
-                    st, is_s, _ = classify_vendor(vr.get("vendor_code"), vr.get("vendor_name"))
+                    v_code = vr.get("vendor_code") or str(vr["vendor_id"])
+                    st, is_s, _ = classify_vendor(v_code, vr.get("vendor_name"))
                     if st == "oem":
                         oem_no_offers_count += 1
                         excluded_suppliers.append(
                             ExcludedSupplierInfo(
-                                vendor_id=int(vr["vendor_id"]),
-                                vendor_code=vr.get("vendor_code"),
+                                vendor_id=vr["vendor_id"],
+                                vendor_code=v_code,
                                 vendor_name=vr["vendor_name"],
                                 supplier_type=st,
                                 is_synthetic=is_s,
@@ -89,8 +131,8 @@ class ProcurementService:
                         synth_excluded_count += 1
                         excluded_suppliers.append(
                             ExcludedSupplierInfo(
-                                vendor_id=int(vr["vendor_id"]),
-                                vendor_code=vr.get("vendor_code"),
+                                vendor_id=vr["vendor_id"],
+                                vendor_code=v_code,
                                 vendor_name=vr["vendor_name"],
                                 supplier_type=st,
                                 is_synthetic=is_s,
@@ -238,36 +280,52 @@ class ProcurementService:
 
     @staticmethod
     def get_recommendations(priority: Optional[str] = None, limit: int = 100) -> List[dict]:
-        query = """
-            SELECT 
-                pr.*,
-                p.part_number,
-                p.part_number AS sku,
-                p.part_name,
-                p.part_name AS part,
-                p.category,
-                latest_v.vendor_name AS primary_supplier
-            FROM procurement_recommendations pr
-            JOIN parts p ON p.part_id = pr.part_id
-            LEFT JOIN LATERAL (
-                SELECT v.vendor_name 
-                FROM purchase_order_items poi
-                JOIN purchase_orders po ON po.po_id = poi.po_id
-                JOIN vendors v ON v.vendor_id = po.vendor_id
-                WHERE poi.part_id = p.part_id
-                ORDER BY po.po_date DESC NULLS LAST, po.po_id DESC
-                LIMIT 1
-            ) latest_v ON true
-            WHERE 1=1
-        """
-        params = []
-        if priority:
-            query += " AND LOWER(pr.priority) = LOWER(%s)"
-            params.append(priority)
-        query += " ORDER BY pr.estimated_cost DESC LIMIT %s"
-        params.append(limit)
-
         with get_db_connection() as conn:
+            po_cols = get_table_columns(conn, "purchase_orders")
+            if "po_id" in po_cols:
+                lateral_sql = """
+                    LEFT JOIN LATERAL (
+                        SELECT v.vendor_name 
+                        FROM purchase_order_items poi
+                        JOIN purchase_orders po ON po.po_id = poi.po_id
+                        JOIN vendors v ON CAST(v.vendor_id AS TEXT) = CAST(po.vendor_id AS TEXT)
+                        WHERE poi.part_id = p.part_id
+                        ORDER BY po.po_date DESC NULLS LAST, po.po_id DESC
+                        LIMIT 1
+                    ) latest_v ON true
+                """
+            else:
+                lateral_sql = """
+                    LEFT JOIN LATERAL (
+                        SELECT COALESCE(v.vendor_name, po.vendor_name) AS vendor_name
+                        FROM purchase_orders po
+                        LEFT JOIN vendors v ON CAST(v.vendor_id AS TEXT) = CAST(po.vendor_id AS TEXT)
+                        WHERE po.part_id = p.part_id
+                        ORDER BY po.po_date DESC NULLS LAST, po.po_number DESC
+                        LIMIT 1
+                    ) latest_v ON true
+                """
+            query = f"""
+                SELECT 
+                    pr.*,
+                    p.part_number,
+                    p.part_number AS sku,
+                    p.part_name,
+                    p.part_name AS part,
+                    p.category,
+                    latest_v.vendor_name AS primary_supplier
+                FROM procurement_recommendations pr
+                JOIN parts p ON p.part_id = pr.part_id
+                {lateral_sql}
+                WHERE 1=1
+            """
+            params = []
+            if priority:
+                query += " AND LOWER(pr.priority) = LOWER(%s)"
+                params.append(priority)
+            query += " ORDER BY pr.estimated_cost DESC LIMIT %s"
+            params.append(limit)
+
             rows = conn.execute(query, params).fetchall()
             results = []
             for r in rows:

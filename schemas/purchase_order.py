@@ -1,5 +1,5 @@
-from datetime import datetime
-from typing import Any, List, Literal, Optional
+from datetime import date, datetime
+from typing import Any, List, Literal, Optional, Union
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
@@ -29,11 +29,11 @@ class PurchaseOrderItemCreate(BaseModel):
 
 
 class PurchaseOrderItemResponse(BaseModel):
-    po_item_id: int
-    id: int  # frontend alias for po_item_id
-    po_id: int
-    purchase_order_id: int  # frontend alias for po_id
-    part_id: int
+    po_item_id: Union[int, str]
+    id: Union[int, str]  # frontend alias for po_item_id
+    po_id: Union[int, str]
+    purchase_order_id: Union[int, str]  # frontend alias for po_id
+    part_id: Union[int, str]
     part_name: Optional[str] = None
     part: Optional[str] = None  # frontend alias
     part_number: Optional[str] = None
@@ -57,8 +57,8 @@ class PurchaseOrderItemResponse(BaseModel):
 
 class PurchaseOrderCreate(BaseModel):
     po_number: Optional[str] = Field(None, description="Optional custom PO Number (auto-generated if omitted)")
-    vendor_id: Optional[int] = None
-    supplier_id: Optional[int] = None  # alias
+    vendor_id: Optional[Union[int, str]] = None
+    supplier_id: Optional[Union[int, str]] = None  # alias
     vendor: Optional[str] = None  # name or code
     supplier: Optional[str] = None  # alias
     po_date: Optional[datetime] = None
@@ -79,39 +79,39 @@ class PurchaseOrderCreate(BaseModel):
 
 
 class PurchaseOrderUpdate(BaseModel):
-    vendor_id: Optional[int] = None
-    supplier_id: Optional[int] = None
-    expected_delivery_date: Optional[datetime] = None
-    expected_date: Optional[datetime] = None
+    vendor_id: Optional[Union[int, str]] = None
+    supplier_id: Optional[Union[int, str]] = None
+    expected_delivery_date: Optional[Union[datetime, date, str]] = None
+    expected_date: Optional[Union[datetime, date, str]] = None
     status: Optional[str] = None
     payment_terms: Optional[str] = None
     currency: Optional[str] = None
 
 
 class PurchaseOrderStatusUpdate(BaseModel):
-    status: Literal["Draft", "draft", "Ordered", "ordered", "Received", "received", "Cancelled", "cancelled"]
+    status: Literal["Draft", "draft", "Ordered", "ordered", "Open", "open", "Received", "received", "Cancelled", "cancelled"]
 
 
 class PurchaseOrderResponse(BaseModel):
-    po_id: int
-    id: int  # frontend alias
+    po_id: Union[int, str]
+    id: Union[int, str]  # frontend alias
     po_number: str
     poNumber: str  # frontend alias
-    vendor_id: Optional[int] = None
-    supplier_id: Optional[int] = None  # frontend alias
+    vendor_id: Optional[Union[int, str]] = None
+    supplier_id: Optional[Union[int, str]] = None  # frontend alias
     vendor_name: Optional[str] = None
     supplier_name: Optional[str] = None  # frontend alias
     supplier: Optional[str] = None  # frontend alias
     depot: str = "KSRTC Central Stores"
     status: str
-    po_date: Optional[datetime] = None
-    order_date: Optional[datetime] = None  # frontend alias
+    po_date: Optional[Union[datetime, date, str]] = None
+    order_date: Optional[Union[datetime, date, str]] = None  # frontend alias
     poDate: Optional[str] = None  # frontend alias (YYYY-MM-DD)
-    expected_delivery_date: Optional[datetime] = None
-    expected_date: Optional[datetime] = None  # frontend alias
+    expected_delivery_date: Optional[Union[datetime, date, str]] = None
+    expected_date: Optional[Union[datetime, date, str]] = None  # frontend alias
     expectedDelivery: Optional[str] = None  # frontend alias (YYYY-MM-DD)
-    actual_delivery_date: Optional[datetime] = None
-    received_date: Optional[datetime] = None  # frontend alias
+    actual_delivery_date: Optional[Union[datetime, date, str]] = None
+    received_date: Optional[Union[datetime, date, str]] = None  # frontend alias
     payment_terms: Optional[str] = None
     currency: Optional[str] = "INR"
     total_order_value: float

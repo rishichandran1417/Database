@@ -16,7 +16,7 @@ from schemas.purchase_order import (
     PurchaseOrderSummaryResponse,
     PurchaseOrderUpdate,
 )
-from database.connection import get_db_connection
+from database.connection import get_db_connection, get_table_columns
 
 router = APIRouter(tags=["Purchase Orders"])
 
@@ -75,8 +75,10 @@ def create_purchase_order(payload: PurchaseOrderCreate):
 def update_purchase_order(id_or_number: str, payload: PurchaseOrderUpdate):
     with get_db_connection() as conn:
         with conn.transaction():
-            where_clause = "po_id = %s" if id_or_number.isdigit() else "po_number = %s"
-            val = int(id_or_number) if id_or_number.isdigit() else id_or_number
+            po_cols = get_table_columns(conn, "purchase_orders")
+            has_po_id = "po_id" in po_cols
+            where_clause = "po_id = %s" if (has_po_id and id_or_number.isdigit()) else "po_number = %s"
+            val = int(id_or_number) if (has_po_id and id_or_number.isdigit()) else id_or_number
             po = conn.execute(f"SELECT * FROM purchase_orders WHERE {where_clause}", (val,)).fetchone()
             if not po:
                 raise HTTPException(status_code=404, detail="Purchase order not found.")
@@ -86,18 +88,23 @@ def update_purchase_order(id_or_number: str, payload: PurchaseOrderUpdate):
             for k, v in update_data.items():
                 if k in ("supplier_id",):
                     db_update["vendor_id"] = v
-                elif k in ("expected_date",):
-                    db_update["expected_delivery_date"] = v
-                else:
+                elif k in ("expected_date", "expected_delivery_date"):
+                    col = "expected_delivery_date" if has_po_id else "promised_delivery_date"
+                    db_update[col] = v
+                elif k == "status" and not has_po_id:
+                    db_update["po_status"] = v
+                elif k in po_cols:
                     db_update[k] = v
 
+            id_col = "po_id" if has_po_id else "po_number"
+            id_val = po[id_col]
             if db_update:
                 set_clauses = [f"{k} = %s" for k in db_update.keys()]
                 vals = list(db_update.values())
-                vals.append(po["po_id"])
-                conn.execute(f"UPDATE purchase_orders SET {', '.join(set_clauses)} WHERE po_id = %s", vals)
+                vals.append(id_val)
+                conn.execute(f"UPDATE purchase_orders SET {', '.join(set_clauses)} WHERE {id_col} = %s", vals)
 
-            return PurchaseOrderService.get_purchase_order(str(po["po_id"]))
+            return PurchaseOrderService.get_purchase_order(str(id_val))
 
 
 @router.patch("/purchase-orders/{id_or_number}/status", response_model=PurchaseOrderResponse, dependencies=[Depends(verify_api_key)])
