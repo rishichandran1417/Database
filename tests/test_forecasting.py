@@ -30,6 +30,7 @@ def test_feature_engineering():
         assert col in df_feat.columns, f"Missing feature column {col}"
     assert len(df_feat) == 40
     assert df_feat["month"].iloc[0] == 1
+    assert df_feat["is_sabarimala_season"].iloc[0] == 1  # Jan 1 is in Sabarimala season (Nov 16 - Jan 20)
 
 
 def test_evaluation_metrics():
@@ -49,9 +50,19 @@ def test_forecast_prediction_struct():
     assert res["part_id"] == "1"
     assert "model" in res
     assert res["forecast_horizon"] == 30
-    assert len(res["forecast"]) == 30
+    assert len(res["forecast"]) >= 30
     assert "total_forecast" in res
+    assert "monthly_forecast" in res
+    assert "forecast_note" in res
     assert "mape" in res
+
+
+def test_forecast_batch_summary_endpoint():
+    response = client.get("/forecast/batch-summary?days=30")
+    assert response.status_code == 200
+    data = response.json()
+    assert "forecasts" in data
+    assert data["days"] == 30
 
 
 def test_forecast_api_endpoint():

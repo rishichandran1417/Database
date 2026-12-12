@@ -60,14 +60,25 @@ class ForecastPoint(BaseModel):
 
 
 class ForecastEndpointResponse(BaseModel):
+    status: str = "ok"
     part_id: str
-    model: str = "XGBoost"
+    part_name: Optional[str] = None
+    part_category: Optional[str] = None
+    historical_records: int = 0
+    model: str = "XGBoost (count:poisson)"
+    model_version: Optional[str] = None
     forecast_horizon: int = 30
     forecast: List[Dict[str, Any]] = Field(default_factory=list)
     total_forecast: float = 0.0
-    mape: float = 0.0
+    monthly_forecast: int = 0
+    forecast_note: Optional[str] = None
+    message: Optional[str] = None
+    mape: Optional[float] = 0.0
+    wape: Optional[float] = None
+    smape: Optional[float] = None
     mae: Optional[float] = None
     rmse: Optional[float] = None
+    bias: Optional[float] = None
 
 
 class ForecastPredictRequest(BaseModel):

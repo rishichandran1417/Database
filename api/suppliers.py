@@ -2,7 +2,7 @@
 Suppliers & Vendors API Router.
 """
 
-from typing import List, Optional
+from typing import List, Optional, Union
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from psycopg import errors
 
@@ -117,16 +117,23 @@ def create_vendor(payload: VendorCreate):
 
 @router.put("/vendors/{vendor_id}", response_model=VendorResponse, dependencies=[Depends(verify_api_key)])
 @router.put("/suppliers/{vendor_id}", response_model=SupplierResponse, dependencies=[Depends(verify_api_key)])
-def update_vendor(vendor_id: int, payload: VendorUpdate):
+def update_vendor(vendor_id: Union[int, str], payload: VendorUpdate):
     with get_db_connection() as conn:
         with conn.transaction():
-            existing = conn.execute("SELECT * FROM vendors WHERE vendor_id = %s", (vendor_id,)).fetchone()
+            v_cols = get_table_columns(conn, "vendors")
+            existing = conn.execute(
+                "SELECT * FROM vendors WHERE CAST(vendor_id AS TEXT) = %s",
+                (str(vendor_id),),
+            ).fetchone()
             if not existing:
                 raise HTTPException(status_code=404, detail=f"Vendor with id {vendor_id} not found.")
 
             update_data = payload.model_dump(exclude_unset=True)
             if not update_data:
                 return build_vendor_dict(dict(existing))
+
+            lt_col = "standard_lead_time_days" if "standard_lead_time_days" in v_cols else "default_lead_time_days"
+            status_col = "active_status" if "active_status" in v_cols else "contract_supplier_status"
 
             db_update = {}
             for k, v in update_data.items():
@@ -140,19 +147,20 @@ def update_vendor(vendor_id: int, payload: VendorUpdate):
                     db_update["contact_phone"] = v
                 elif k in ("category",):
                     db_update["vendor_category"] = v
-                elif k in ("lead_time_days", "avgLeadTimeDays"):
-                    db_update["default_lead_time_days"] = v
-                elif k in ("status",):
-                    db_update["active_status"] = v
+                elif k in ("lead_time_days", "avgLeadTimeDays", "default_lead_time_days"):
+                    db_update[lt_col] = v
+                elif k in ("status", "active_status"):
+                    db_update[status_col] = v
                 else:
                     db_update[k] = v
 
+            db_update = {k: v for k, v in db_update.items() if k in v_cols}
             if db_update:
                 set_clauses = [f"{k} = %s" for k in db_update.keys()]
                 values = list(db_update.values())
-                values.append(vendor_id)
+                values.append(str(vendor_id))
                 try:
-                    query = f"UPDATE vendors SET {', '.join(set_clauses)} WHERE vendor_id = %s RETURNING *"
+                    query = f"UPDATE vendors SET {', '.join(set_clauses)} WHERE CAST(vendor_id AS TEXT) = %s RETURNING *"
                     updated = conn.execute(query, values).fetchone()
                     return build_vendor_dict(dict(updated))
                 except errors.UniqueViolation:
@@ -162,10 +170,13 @@ def update_vendor(vendor_id: int, payload: VendorUpdate):
 
 @router.delete("/vendors/{vendor_id}", status_code=204, dependencies=[Depends(verify_api_key)])
 @router.delete("/suppliers/{vendor_id}", status_code=204, dependencies=[Depends(verify_api_key)])
-def delete_vendor(vendor_id: int):
+def delete_vendor(vendor_id: Union[int, str]):
     with get_db_connection() as conn:
         with conn.transaction():
-            deleted = conn.execute("DELETE FROM vendors WHERE vendor_id = %s RETURNING vendor_id", (vendor_id,)).fetchone()
+            deleted = conn.execute(
+                "DELETE FROM vendors WHERE CAST(vendor_id AS TEXT) = %s RETURNING vendor_id",
+                (str(vendor_id),),
+            ).fetchone()
             if not deleted:
                 raise HTTPException(status_code=404, detail=f"Vendor with id {vendor_id} not found.")
     return None

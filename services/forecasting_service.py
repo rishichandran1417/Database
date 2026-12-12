@@ -17,7 +17,12 @@ from schemas.forecast import (
     ForecastResponse,
     ForecastEndpointResponse,
 )
-from ml.forecasting.predict import predict_demand_for_part, load_model_artifact, MODEL_PATH
+from ml.forecasting.predict import (
+    get_batch_30d_forecast_summary,
+    predict_demand_for_part,
+    load_model_artifact,
+    MODEL_PATH,
+)
 import os
 
 logger = logging.getLogger("ksrtc_backend.services.forecasting")
@@ -109,5 +114,10 @@ class ForecastingService:
 
     @staticmethod
     def generate_part_forecast(part_id: int, forecast_horizon: int = 30) -> Dict[str, Any]:
-        """Generates 30-day XGBoost demand forecast for a single part using ML engine."""
+        """Generates dynamic XGBoost (count:poisson) demand forecast for a single part."""
         return predict_demand_for_part(part_id, forecast_horizon=forecast_horizon)
+
+    @staticmethod
+    def get_batch_forecast_summary(days: int = 30) -> Dict[str, Any]:
+        """Returns 30-day XGBoost numeric forecast per part for the Inventory tab."""
+        return get_batch_30d_forecast_summary(days=days)

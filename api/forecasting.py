@@ -65,6 +65,12 @@ def get_forecasts(
     return ForecastingService.get_forecasts(part_id, model_name, limit)
 
 
+@router.get("/forecast/batch-summary", response_model=None)
+def get_batch_forecast_summary(days: int = Query(30, ge=1, le=90)):
+    """Returns dynamic 30-day XGBoost forecast numbers for all parts (Inventory tab)."""
+    return ForecastingService.get_batch_forecast_summary(days=days)
+
+
 @router.get("/forecast/{part_id}", response_model=ForecastEndpointResponse)
 def get_forecast_for_part(part_id: int, forecast_horizon: int = Query(30, ge=1, le=365)):
     """Generates 30-day XGBoost demand forecast for specified part_id."""

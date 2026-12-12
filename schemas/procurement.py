@@ -103,42 +103,52 @@ class ProcurementOptimizationRequest(BaseModel):
 
 class OptimizedOrderItem(BaseModel):
     part_id: int
-    part_number: str
+    part_number: Optional[str] = None
     part_name: str
-    category: str
-    criticality: str
-    current_inventory: int
-    safety_stock: int
-    reorder_point: int
-    forecast_demand: float
-    recommended_order_quantity: int
-    unit_cost: float
-    total_cost: float
+    category: Optional[str] = "General"
+    criticality: Optional[str] = "Standard"
+    current_inventory: int = 0
+    safety_stock: int = 0
+    reorder_point: int = 0
+    forecast_demand: float = 0.0
+    recommended_order_quantity: Optional[int] = None
+    recommended_quantity: Optional[int] = None
+    quantity: Optional[int] = None
+    unit_cost: Optional[float] = None
+    unit_price: Optional[float] = None
+    total_cost: float = 0.0
     supplier_id: Optional[Union[int, str]] = None
     supplier_name: Optional[str] = None
-    supplier_type: Optional[str] = None
-    is_synthetic: Optional[bool] = None
-    verification_status: Optional[str] = None
-    offer_source: Optional[str] = None
-    lead_time_days: int
-    minimum_order_quantity: int
-    priority: str
-    reason: str
+    supplier: Optional[str] = None
+    lead_time_days: int = 7
+    minimum_order_quantity: int = 1
+    priority: str = "Medium"
+    reason: str = ""
+
+    model_config = ConfigDict(extra="allow")
 
 
 class ProcurementOptimizationResponse(BaseModel):
     status: str = "optimal"
-    optimization_engine: str = "PuLP Linear Programming"
+    message: Optional[str] = None
+    optimization_engine: str = "PuLP MILP (HiGHS)"
     solver_status: Optional[str] = None
-    sourcing_mode: SourcingMode = "include_demo"
+    sourcing_mode: Optional[SourcingMode] = None
     generated_at: str
-    total_parts_analyzed: int
+    total_parts_analyzed: int = 0
     eligible_parts_count: int = 0
     excluded_parts_count: int = 0
-    total_parts_to_order: int
-    total_recommended_spend: float
+    funded_parts_count: int = 0
+    unfunded_parts_count: int = 0
+    total_parts_to_order: int = 0
+    total_recommended_spend: float = 0.0
     budget_cap: Optional[float] = None
+    remaining_budget: Optional[float] = None
     budget_utilization_pct: Optional[float] = None
+    budget_required_for_full_coverage: Optional[float] = None
     excluded_suppliers: List[ExcludedSupplierInfo] = Field(default_factory=list)
     warnings: List[str] = Field(default_factory=list)
-    recommendations: List[OptimizedOrderItem]
+    unfunded_parts: List[Dict[str, Any]] = Field(default_factory=list)
+    recommendations: List[Dict[str, Any]] = Field(default_factory=list)
+
+    model_config = ConfigDict(extra="allow")

@@ -11,6 +11,7 @@ class VendorBase(BaseModel):
     vendor_name: Optional[str] = Field(None, min_length=2, max_length=255)
     supplier_name: Optional[str] = Field(None, min_length=2, max_length=255, description="Alias for vendor_name")
     name: Optional[str] = Field(None, min_length=2, max_length=255, description="Frontend alias for vendor_name")
+    address: Optional[str] = None
     city: Optional[str] = None
     state: Optional[str] = None
     country: Optional[str] = "India"
@@ -88,6 +89,7 @@ class VendorUpdate(BaseModel):
     vendor_name: Optional[str] = None
     supplier_name: Optional[str] = None
     name: Optional[str] = None
+    address: Optional[str] = None
     city: Optional[str] = None
     state: Optional[str] = None
     country: Optional[str] = None

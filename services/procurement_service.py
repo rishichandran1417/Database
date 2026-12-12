@@ -1,24 +1,19 @@
 """
-Procurement Service bridging database queries, PuLP optimization engine, and procurement recommendations.
+Procurement Service bridging Neon database queries, PuLP + HiGHS optimization engine,
+and procurement recommendations.
 """
 
 import logging
+import math
 from datetime import datetime, timezone
 from typing import List, Optional, Dict, Any
 from fastapi import HTTPException
 
 from database.connection import get_db_connection, get_table_columns
-from database.queries import SELECT_PULP_OPTIMIZATION_INPUT
-from services.supplier_service import classify_vendor
 from schemas.procurement import (
-    ExcludedSupplierInfo,
     PuLPOptimizationInputItem,
     PuLPOptimizationInputResponse,
     ProcurementOptimizationRequest,
-    ProcurementOptimizationResponse,
-    ProcurementRecommendationCreate,
-    ProcurementRecommendationBatchCreate,
-    ProcurementRecommendationResponse,
     SourcingMode,
 )
 from ml.procurement.optimize import run_procurement_optimization
@@ -27,180 +22,270 @@ logger = logging.getLogger("ksrtc_backend.services.procurement")
 DEPOT_NAME = "KSRTC Central Stores"
 
 
+def _calc_lead_time_demand(daily_forecasts: List[float], lead_time_days: int) -> float:
+    """
+    Sums demand_forecast over lead_time_days.
+    If lead_time_days exceeds the stored forecast horizon, extends with the average daily forecast.
+    """
+    if not daily_forecasts or lead_time_days <= 0:
+        return 0.0
+    k = len(daily_forecasts)
+    if lead_time_days <= k:
+        return float(sum(daily_forecasts[:lead_time_days]))
+    avg_daily = float(sum(daily_forecasts)) / float(k)
+    return float(sum(daily_forecasts)) + float(lead_time_days - k) * avg_daily
+
+
 class ProcurementService:
     @staticmethod
-    def get_pulp_optimization_input(sourcing_mode: SourcingMode = "include_demo") -> PuLPOptimizationInputResponse:
-        try:
-            with get_db_connection() as conn:
-                po_cols = get_table_columns(conn, "purchase_orders")
-                v_cols = get_table_columns(conn, "vendors")
-                if "po_id" in po_cols and "vendor_code" in v_cols:
-                    rows = conn.execute(SELECT_PULP_OPTIMIZATION_INPUT).fetchall()
-                else:
-                    lt_expr = "COALESCE(p.lead_time_days, v.standard_lead_time_days, 7)" if "standard_lead_time_days" in v_cols else "COALESCE(p.lead_time_days, 7)"
-                    rows = conn.execute(
-                        f"""
-                        SELECT 
-                            p.part_id, p.part_number, p.part_number AS sku,
-                            p.part_name, p.part_name AS name, p.category,
-                            COALESCE(p.criticality, 'Essential') AS criticality,
-                            COALESCE(i.current_stock, 0) AS current_inventory,
-                            COALESCE(i.reorder_point, p.reorder_point, 10) AS reorder_point,
-                            COALESCE(i.safety_stock, p.safety_stock, 5) AS safety_stock,
-                            COALESCE(i.maximum_stock, 50) AS max_stock,
-                            COALESCE(latest_fc.forecast_quantity, 15.0) AS forecast_demand,
-                            latest_po.vendor_id,
-                            latest_po.vendor_id AS supplier_id,
-                            CAST(latest_po.vendor_id AS TEXT) AS vendor_code,
-                            COALESCE(v.vendor_name, latest_po.vendor_name) AS vendor_name,
-                            COALESCE(v.vendor_name, latest_po.vendor_name) AS supplier_name,
-                            COALESCE(latest_po.unit_price_inr, p.standard_cost, 0.0) AS supplier_unit_cost,
-                            {lt_expr} AS lead_time_days,
-                            COALESCE(p.minimum_order_quantity, 1) AS minimum_order_quantity
-                        FROM parts p
-                        LEFT JOIN inventory i ON i.part_id = p.part_id
-                        LEFT JOIN LATERAL (
-                            SELECT forecast_quantity FROM forecasts f
-                            WHERE f.part_id = p.part_id ORDER BY forecast_date DESC LIMIT 1
-                        ) latest_fc ON true
-                        LEFT JOIN LATERAL (
-                            SELECT po.vendor_id, po.vendor_name, po.unit_price_inr
-                            FROM purchase_orders po
-                            WHERE po.part_id = p.part_id
-                            ORDER BY po.po_date DESC NULLS LAST, po.po_number DESC
-                            LIMIT 1
-                        ) latest_po ON true
-                        LEFT JOIN vendors v ON CAST(v.vendor_id AS TEXT) = CAST(latest_po.vendor_id AS TEXT)
-                        ORDER BY p.part_name ASC
-                        """
-                    ).fetchall()
-                vendor_rows = conn.execute(
-                    "SELECT * FROM vendors ORDER BY vendor_id"
+    def _load_neon_optimization_bundle(parts_filter: Optional[List[int]] = None) -> Dict[str, Any]:
+        """
+        Loads real Neon data from inventory, parts, part_parameters, vendors,
+        demand_forecast, purchase_orders, and manufacturer_part_offers without
+        any vendor/synthetic filtering.
+        """
+        with get_db_connection() as conn:
+            part_rows = conn.execute(
+                """
+                SELECT
+                    p.part_id,
+                    p.part_number,
+                    p.part_name,
+                    p.category,
+                    COALESCE(p.criticality, 'Standard') AS criticality,
+                    COALESCE(i.current_stock, 0) AS current_stock,
+                    COALESCE(i.stock_in_transit, 0) AS stock_in_transit,
+                    COALESCE(i.reorder_point, p.reorder_point, 0) AS reorder_point,
+                    COALESCE(i.safety_stock, p.safety_stock, 0) AS safety_stock,
+                    COALESCE(i.maximum_stock, 50) AS maximum_stock,
+                    pp.primary_vendor_id,
+                    pp.secondary_vendor_id,
+                    COALESCE(pp.target_service_level_pct, 95.0) AS target_service_level_pct
+                FROM parts p
+                JOIN inventory i ON i.part_id = p.part_id
+                LEFT JOIN part_parameters pp ON pp.part_id = p.part_id
+                ORDER BY p.part_id ASC
+                """
+            ).fetchall()
+
+            vendor_rows = conn.execute(
+                """
+                SELECT
+                    CAST(vendor_id AS TEXT) AS vendor_id,
+                    vendor_name,
+                    COALESCE(standard_lead_time_days, 7) AS standard_lead_time_days,
+                    COALESCE(minimum_order_quantity, 1) AS minimum_order_quantity
+                FROM vendors
+                """
+            ).fetchall()
+            vendors_by_id = {str(v["vendor_id"]): dict(v) for v in vendor_rows}
+
+            # Daily demand_forecast per part (latest model_version)
+            fc_rows = conn.execute(
+                """
+                WITH latest_ver AS (
+                    SELECT model_version
+                    FROM demand_forecast
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                )
+                SELECT part_id, forecast_date, forecast_qty
+                FROM demand_forecast
+                WHERE model_version = (SELECT model_version FROM latest_ver)
+                ORDER BY part_id ASC, forecast_date ASC
+                """
+            ).fetchall()
+            fc_by_part: Dict[int, List[float]] = {}
+            for fr in fc_rows:
+                fc_by_part.setdefault(int(fr["part_id"]), []).append(max(0.0, float(fr["forecast_qty"] or 0.0)))
+
+            # Latest purchase_orders.unit_price_inr per (part_id, vendor_id)
+            po_rows = conn.execute(
+                """
+                SELECT DISTINCT ON (part_id, CAST(vendor_id AS TEXT))
+                    part_id,
+                    CAST(vendor_id AS TEXT) AS vendor_id,
+                    unit_price_inr
+                FROM purchase_orders
+                WHERE part_id IS NOT NULL
+                  AND vendor_id IS NOT NULL
+                  AND unit_price_inr IS NOT NULL
+                  AND unit_price_inr > 0
+                ORDER BY part_id, CAST(vendor_id AS TEXT), po_date DESC NULLS LAST, po_number DESC
+                """
+            ).fetchall()
+            po_price_map: Dict[tuple, float] = {
+                (int(r["part_id"]), str(r["vendor_id"])): float(r["unit_price_inr"])
+                for r in po_rows
+            }
+
+            # Manufacturer offers (MFR00001 - MFR00012) read directly from manufacturer_part_offers
+            mfr_offers_by_part: Dict[int, List[Dict[str, Any]]] = {}
+            try:
+                mfr_rows = conn.execute(
+                    """
+                    SELECT
+                        m.part_id,
+                        CAST(m.vendor_id AS TEXT) AS vendor_id,
+                        m.unit_price_inr,
+                        m.lead_time_days,
+                        m.moq,
+                        m.terms_source,
+                        v.vendor_name
+                    FROM manufacturer_part_offers m
+                    JOIN vendors v ON CAST(v.vendor_id AS TEXT) = CAST(m.vendor_id AS TEXT)
+                    WHERE CAST(m.vendor_id AS TEXT) LIKE 'MFR%%'
+                    ORDER BY m.part_id ASC, m.unit_price_inr ASC
+                    """
                 ).fetchall()
+                for mr in mfr_rows:
+                    mfr_offers_by_part.setdefault(int(mr["part_id"]), []).append(dict(mr))
+            except Exception as e:
+                logger.debug("manufacturer_part_offers lookup notice: %s", e)
 
-                all_items: List[PuLPOptimizationInputItem] = []
-                verified_count = 0
-                synthetic_count = 0
+        filter_set = set(parts_filter) if parts_filter else None
+        eligible_parts: List[Dict[str, Any]] = []
+        input_items: List[PuLPOptimizationInputItem] = []
 
-                for r in rows:
-                    row_d = dict(r)
-                    sup_type, is_synth, ver_status = classify_vendor(
-                        row_d.get("vendor_code"), row_d.get("vendor_name")
+        for r in part_rows:
+            pid = int(r["part_id"])
+            if filter_set is not None and pid not in filter_set:
+                continue
+
+            curr_stock = int(r["current_stock"] or 0)
+            in_transit = int(r["stock_in_transit"] or 0)
+            eff_stock = curr_stock + in_transit
+            rop = int(r["reorder_point"] or 0)
+            safety = int(r["safety_stock"] or 0)
+            daily_fc = fc_by_part.get(pid, [])
+
+            candidate_offers: List[Dict[str, Any]] = []
+            seen_vendors = set()
+
+            # 1. Primary and secondary vendors from part_parameters
+            for vid_raw in (r["primary_vendor_id"], r["secondary_vendor_id"]):
+                if not vid_raw:
+                    continue
+                vid = str(vid_raw).strip()
+                if vid in seen_vendors:
+                    continue
+                v_meta = vendors_by_id.get(vid)
+                price = po_price_map.get((pid, vid))
+                if not v_meta or price is None or price <= 0:
+                    continue
+                seen_vendors.add(vid)
+                lt_days = max(1, int(v_meta["standard_lead_time_days"] or 7))
+                moq = max(1, int(v_meta["minimum_order_quantity"] or 1))
+                lt_demand = _calc_lead_time_demand(daily_fc, lt_days)
+                if eff_stock - lt_demand < safety:
+                    raw_need = max(0.0, lt_demand + safety - eff_stock)
+                    order_qty = int(math.ceil(raw_need / float(moq)) * moq) if raw_need > 0 else 0
+                    if order_qty > 0:
+                        risk = max(0.0, (safety - (eff_stock - lt_demand)) / max(1.0, float(safety)))
+                        candidate_offers.append({
+                            "vendor_id": vid,
+                            "vendor_name": v_meta["vendor_name"],
+                            "unit_price_inr": round(price, 2),
+                            "lead_time_days": lt_days,
+                            "moq": moq,
+                            "lead_time_demand": round(lt_demand, 2),
+                            "order_qty": order_qty,
+                            "offer_cost": round(order_qty * price, 2),
+                            "stockout_risk": risk,
+                            "is_illustrative": False,
+                        })
+
+            # 2. Manufacturer offers from manufacturer_part_offers (MFR00001 - MFR00012)
+            for mo in mfr_offers_by_part.get(pid, []):
+                vid = str(mo["vendor_id"]).strip()
+                if vid in seen_vendors:
+                    continue
+                price = float(mo["unit_price_inr"] or 0.0)
+                if price <= 0:
+                    continue
+                seen_vendors.add(vid)
+                lt_days = max(1, int(mo["lead_time_days"] or 7))
+                moq = max(1, int(mo["moq"] or 1))
+                lt_demand = _calc_lead_time_demand(daily_fc, lt_days)
+                if eff_stock - lt_demand < safety:
+                    raw_need = max(0.0, lt_demand + safety - eff_stock)
+                    order_qty = int(math.ceil(raw_need / float(moq)) * moq) if raw_need > 0 else 0
+                    if order_qty > 0:
+                        risk = max(0.0, (safety - (eff_stock - lt_demand)) / max(1.0, float(safety)))
+                        candidate_offers.append({
+                            "vendor_id": vid,
+                            "vendor_name": mo["vendor_name"],
+                            "unit_price_inr": round(price, 2),
+                            "lead_time_days": lt_days,
+                            "moq": moq,
+                            "lead_time_demand": round(lt_demand, 2),
+                            "order_qty": order_qty,
+                            "offer_cost": round(order_qty * price, 2),
+                            "stockout_risk": risk,
+                            "is_illustrative": True,
+                        })
+
+            if candidate_offers:
+                eligible_parts.append({
+                    "part_id": pid,
+                    "sku": r["part_number"],
+                    "part_name": r["part_name"],
+                    "category": r["category"],
+                    "criticality": r["criticality"],
+                    "target_service_level_pct": float(r["target_service_level_pct"] or 95.0),
+                    "current_stock": curr_stock,
+                    "stock_in_transit": in_transit,
+                    "reorder_point": rop,
+                    "safety_stock": safety,
+                    "max_stock": int(r["maximum_stock"] or 50),
+                    "candidate_offers": candidate_offers,
+                })
+                first_off = candidate_offers[0]
+                input_items.append(
+                    PuLPOptimizationInputItem(
+                        part_id=pid,
+                        part_number=r["part_number"],
+                        sku=r["part_number"],
+                        part_name=r["part_name"],
+                        name=r["part_name"],
+                        category=r["category"],
+                        criticality=r["criticality"],
+                        current_inventory=curr_stock,
+                        reorder_point=rop,
+                        safety_stock=safety,
+                        max_stock=int(r["maximum_stock"] or 50),
+                        forecast_demand=first_off["lead_time_demand"],
+                        vendor_id=first_off["vendor_id"],
+                        supplier_id=first_off["vendor_id"],
+                        vendor_name=first_off["vendor_name"],
+                        supplier_unit_cost=first_off["unit_price_inr"],
+                        lead_time_days=first_off["lead_time_days"],
+                        minimum_order_quantity=first_off["moq"],
+                        offer_eligible=True,
+                        offer_source="illustrative_mfr" if first_off["is_illustrative"] else "po_contract",
                     )
-                    if is_synth:
-                        synthetic_count += 1
-                    else:
-                        verified_count += 1
-
-                    if sourcing_mode == "production" and is_synth:
-                        offer_eligible = False
-                        offer_source = "excluded_synthetic"
-                    elif is_synth:
-                        offer_eligible = True
-                        offer_source = "synthetic_fallback" if sourcing_mode == "prefer_verified" else "historical_po_synthetic"
-                    else:
-                        offer_eligible = True
-                        offer_source = "verified_offer"
-
-                    row_d["supplier_type"] = sup_type
-                    row_d["is_synthetic"] = is_synth
-                    row_d["verification_status"] = ver_status
-                    row_d["offer_eligible"] = offer_eligible
-                    row_d["offer_source"] = offer_source
-                    all_items.append(PuLPOptimizationInputItem(**row_d))
-
-                excluded_suppliers: List[ExcludedSupplierInfo] = []
-                oem_no_offers_count = 0
-                synth_excluded_count = 0
-                for vr in vendor_rows:
-                    v_code = vr.get("vendor_code") or str(vr["vendor_id"])
-                    st, is_s, _ = classify_vendor(v_code, vr.get("vendor_name"))
-                    if st == "oem":
-                        oem_no_offers_count += 1
-                        excluded_suppliers.append(
-                            ExcludedSupplierInfo(
-                                vendor_id=vr["vendor_id"],
-                                vendor_code=v_code,
-                                vendor_name=vr["vendor_name"],
-                                supplier_type=st,
-                                is_synthetic=is_s,
-                                exclusion_reason="no_verified_supplier_part_offers",
-                            )
-                        )
-                    elif sourcing_mode == "production" and is_s:
-                        synth_excluded_count += 1
-                        excluded_suppliers.append(
-                            ExcludedSupplierInfo(
-                                vendor_id=vr["vendor_id"],
-                                vendor_code=v_code,
-                                vendor_name=vr["vendor_name"],
-                                supplier_type=st,
-                                is_synthetic=is_s,
-                                exclusion_reason="synthetic_supplier_excluded_in_production_mode",
-                            )
-                        )
-
-                warnings: List[str] = []
-                if sourcing_mode == "production":
-                    eligible_items = [it for it in all_items if it.offer_eligible]
-                    if not eligible_items:
-                        warnings.append(
-                            f"Production mode active: {synth_excluded_count} synthetic suppliers were excluded and "
-                            f"{oem_no_offers_count} registered OEM suppliers have 0 verified supplier-part offers. "
-                            "No verified offers are available for optimization."
-                        )
-                else:
-                    eligible_items = all_items
-                    if sourcing_mode == "prefer_verified" and verified_count == 0 and synthetic_count > 0:
-                        warnings.append(
-                            f"prefer_verified fallback active: 0 verified OEM offers exist ({oem_no_offers_count} OEMs have no registered offers); "
-                            f"falling back to {synthetic_count} historical synthetic supplier-part offers."
-                        )
-                    elif sourcing_mode == "include_demo" and synthetic_count > 0:
-                        warnings.append(
-                            f"Simulation mode (include_demo): {synthetic_count} parts use synthetic suppliers; "
-                            f"{oem_no_offers_count} registered OEM suppliers have no registered offers."
-                        )
-
-                return PuLPOptimizationInputResponse(
-                    depot=DEPOT_NAME,
-                    generated_at=datetime.now(timezone.utc),
-                    sourcing_mode=sourcing_mode,
-                    verified_offers_count=verified_count,
-                    synthetic_offers_count=synthetic_count,
-                    excluded_suppliers_count=len(excluded_suppliers),
-                    excluded_suppliers=excluded_suppliers,
-                    warnings=warnings,
-                    items=eligible_items,
                 )
-        except Exception as e:
-            logger.warning(f"Could not fetch PuLP optimization input from DB ({e}); using offline baseline input.")
-            items = [
-                PuLPOptimizationInputItem(
-                    part_id=1,
-                    sku="ENG-AL-001",
-                    name="Engine Oil Filter Spin-On",
-                    category="Engine",
-                    criticality="Critical",
-                    current_inventory=5,
-                    reorder_point=30,
-                    safety_stock=15,
-                    max_stock=80,
-                    forecast_demand=25.0,
-                    supplier_unit_cost=850.0,
-                    lead_time_days=7,
-                    minimum_order_quantity=10,
-                )
-            ]
-            return PuLPOptimizationInputResponse(
-                depot=DEPOT_NAME,
-                generated_at=datetime.now(timezone.utc),
-                sourcing_mode=sourcing_mode,
-                verified_offers_count=0,
-                synthetic_offers_count=len(items),
-                items=items if sourcing_mode != "production" else [],
-                warnings=["Database unavailable; offline fallback input used."],
-            )
+
+        return {
+            "total_catalog_parts": len(part_rows),
+            "eligible_parts": eligible_parts,
+            "input_items": input_items,
+        }
+
+    @staticmethod
+    def get_pulp_optimization_input(sourcing_mode: SourcingMode = "include_demo") -> PuLPOptimizationInputResponse:
+        bundle = ProcurementService._load_neon_optimization_bundle()
+        return PuLPOptimizationInputResponse(
+            depot=DEPOT_NAME,
+            generated_at=datetime.now(timezone.utc),
+            sourcing_mode=sourcing_mode,
+            verified_offers_count=len(bundle["input_items"]),
+            synthetic_offers_count=0,
+            excluded_suppliers_count=0,
+            excluded_suppliers=[],
+            warnings=[],
+            items=bundle["input_items"],
+        )
 
     @staticmethod
     def optimize_procurement(
@@ -208,69 +293,37 @@ class ProcurementService:
         sourcing_mode: Optional[SourcingMode] = None,
     ) -> Dict[str, Any]:
         """
-        Executes PuLP linear programming optimization across eligible catalog items.
-        Applies supplier sourcing mode eligibility before optimization.
-        Stores generated recommendations in DB for historical tracking.
+        Executes PuLP + HiGHS MILP optimization over eligible Neon parts without
+        vendor/synthetic filtering.
         """
-        effective_mode: SourcingMode = sourcing_mode or (request.sourcing_mode if request else "include_demo")
-        inp = ProcurementService.get_pulp_optimization_input(sourcing_mode=effective_mode)
-        parts_list = [item.model_dump() for item in inp.items]
+        budget = float(request.total_budget) if (request and request.total_budget is not None) else None
+        parts_filter = request.parts_filter if (request and request.parts_filter) else None
 
-        budget = request.total_budget if request else None
-        if request and request.parts_filter:
-            filter_set = set(request.parts_filter)
-            parts_list = [p for p in parts_list if p["part_id"] in filter_set]
+        bundle = ProcurementService._load_neon_optimization_bundle(parts_filter=parts_filter)
+        opt_result = run_procurement_optimization(
+            bundle["eligible_parts"],
+            total_budget=budget,
+            total_catalog_parts=bundle["total_catalog_parts"],
+        )
 
-        total_catalog_parts = inp.verified_offers_count + inp.synthetic_offers_count
-        eligible_count = len(parts_list)
-        excluded_parts_count = max(0, total_catalog_parts - eligible_count) if not (request and request.parts_filter) else 0
-
-        if effective_mode == "production" and not parts_list:
-            return {
-                "status": "no_verified_offers",
-                "optimization_engine": "PuLP Mixed-Integer Linear Programming",
-                "solver_status": "Not-Run-No-Verified-Offers",
-                "sourcing_mode": effective_mode,
-                "generated_at": datetime.now(timezone.utc).isoformat(),
-                "total_parts_analyzed": total_catalog_parts,
-                "eligible_parts_count": 0,
-                "excluded_parts_count": total_catalog_parts,
-                "total_parts_to_order": 0,
-                "total_recommended_spend": 0.0,
-                "budget_cap": budget,
-                "budget_utilization_pct": 0.0 if (budget is not None and budget > 0) else None,
-                "excluded_suppliers": [s.model_dump() for s in inp.excluded_suppliers],
-                "warnings": inp.warnings,
-                "recommendations": [],
-            }
-
-        opt_result = run_procurement_optimization(parts_list, total_budget=budget)
-        spend = float(opt_result.get("total_recommended_spend", 0.0))
-        opt_result["sourcing_mode"] = effective_mode
-        opt_result["eligible_parts_count"] = eligible_count
-        opt_result["excluded_parts_count"] = excluded_parts_count
-        opt_result["budget_utilization_pct"] = round((spend / budget) * 100.0, 2) if (budget is not None and budget > 0) else None
-        opt_result["excluded_suppliers"] = [s.model_dump() for s in inp.excluded_suppliers]
-        opt_result["warnings"] = inp.warnings
-
-        # Automatically store recommendations in DB for persistence
+        # Persist recommendations in DB when optimal
         if opt_result.get("recommendations"):
             try:
                 with get_db_connection() as conn:
                     with conn.transaction():
                         for rec in opt_result["recommendations"]:
                             conn.execute(
-                                """INSERT INTO procurement_recommendations 
+                                """INSERT INTO procurement_recommendations
                                    (part_id, recommended_quantity, unit_cost, estimated_cost, priority, reason, model_name)
                                    VALUES (%s, %s, %s, %s, %s, %s, %s)""",
                                 (
                                     rec["part_id"],
-                                    rec["recommended_order_quantity"],
-                                    rec["unit_cost"],
+                                    rec["recommended_quantity"],
+                                    rec["unit_price"],
                                     rec["total_cost"],
                                     rec["priority"],
                                     rec["reason"],
-                                    "PuLP-Procurement-Optimizer",
+                                    "PuLP-MILP-HiGHS",
                                 ),
                             )
             except Exception as e:
@@ -285,7 +338,7 @@ class ProcurementService:
             if "po_id" in po_cols:
                 lateral_sql = """
                     LEFT JOIN LATERAL (
-                        SELECT v.vendor_name 
+                        SELECT v.vendor_name
                         FROM purchase_order_items poi
                         JOIN purchase_orders po ON po.po_id = poi.po_id
                         JOIN vendors v ON CAST(v.vendor_id AS TEXT) = CAST(po.vendor_id AS TEXT)
@@ -306,7 +359,7 @@ class ProcurementService:
                     ) latest_v ON true
                 """
             query = f"""
-                SELECT 
+                SELECT
                     pr.*,
                     p.part_number,
                     p.part_number AS sku,

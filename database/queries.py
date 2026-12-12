@@ -5,23 +5,23 @@ The database package is strictly restricted to connection management, SQL querie
 
 # Parts Queries
 SELECT_ALL_PARTS = """
-    SELECT 
+    SELECT
         part_id, part_number, part_name, category, sub_category,
         description, unit_of_measure, criticality, vehicle_system,
         standard_cost, minimum_order_quantity, reorder_point,
         safety_stock, lead_time_days, annual_demand, active_status,
         created_date
-    FROM parts 
+    FROM parts
     WHERE 1=1
 """
 
 SELECT_PART_BY_ID = "SELECT * FROM parts WHERE part_id = %s"
 
 INSERT_PART = """
-    INSERT INTO parts 
-    (part_number, part_name, category, sub_category, description, 
-     unit_of_measure, criticality, vehicle_system, standard_cost, 
-     minimum_order_quantity, reorder_point, safety_stock, 
+    INSERT INTO parts
+    (part_number, part_name, category, sub_category, description,
+     unit_of_measure, criticality, vehicle_system, standard_cost,
+     minimum_order_quantity, reorder_point, safety_stock,
      lead_time_days, annual_demand, active_status, created_date)
     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
     RETURNING *
@@ -51,6 +51,10 @@ INVENTORY_SELECT_COLUMNS = """
     COALESCE(i.reserved_stock, 0) AS reserved_stock,
     COALESCE(i.available_stock, COALESCE(i.current_stock, 0) - COALESCE(i.reserved_stock, 0)) AS available_stock,
     COALESCE(i.stock_in_transit, 0) AS stock_in_transit,
+    p.annual_demand,
+    p.annual_demand AS "annualDemand",
+    p.lead_time_days,
+    p.lead_time_days AS "leadTimeDays",
     COALESCE(i.reorder_point, p.reorder_point, 10) AS reorder_point,
     COALESCE(i.reorder_point, p.reorder_point, 10) AS "reorderPoint",
     COALESCE(i.safety_stock, p.safety_stock, 5) AS safety_stock,
@@ -85,10 +89,10 @@ SELECT_INVENTORY_BY_PART_ID = f"""
 """
 
 UPSERT_INVENTORY = """
-    INSERT INTO inventory 
-    (part_id, current_stock, reserved_stock, available_stock, stock_in_transit, 
+    INSERT INTO inventory
+    (part_id, current_stock, reserved_stock, available_stock, stock_in_transit,
      reorder_point, safety_stock, maximum_stock, average_unit_cost, inventory_value, last_updated)
-    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
+    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
     ON CONFLICT (part_id) DO UPDATE
     SET current_stock = EXCLUDED.current_stock,
         reserved_stock = EXCLUDED.reserved_stock,
@@ -104,7 +108,7 @@ UPSERT_INVENTORY = """
 
 # Demand History Queries
 SELECT_DEMAND_HISTORY = """
-    SELECT 
+    SELECT
         dh.*,
         p.part_number,
         p.part_number AS sku,
@@ -124,7 +128,7 @@ UPSERT_DEMAND_HISTORY = """
 
 # Forecast Queries
 SELECT_FORECASTS = """
-    SELECT 
+    SELECT
         f.*,
         p.part_number,
         p.part_number AS sku,
@@ -141,7 +145,7 @@ INSERT_FORECAST = """
 
 # PuLP Input Query
 SELECT_PULP_OPTIMIZATION_INPUT = """
-    SELECT 
+    SELECT
         p.part_id,
         p.part_number,
         p.part_number AS sku,
@@ -165,10 +169,10 @@ SELECT_PULP_OPTIMIZATION_INPUT = """
     FROM parts p
     LEFT JOIN inventory i ON i.part_id = p.part_id
     LEFT JOIN LATERAL (
-        SELECT forecast_quantity 
-        FROM forecasts f 
-        WHERE f.part_id = p.part_id 
-        ORDER BY forecast_date DESC 
+        SELECT forecast_quantity
+        FROM forecasts f
+        WHERE f.part_id = p.part_id
+        ORDER BY forecast_date DESC
         LIMIT 1
     ) latest_fc ON true
     LEFT JOIN LATERAL (
