@@ -117,6 +117,8 @@ class InventoryUpdate(BaseModel):
 
 
 class InventoryItemResponse(BaseModel):
+    annual_demand: Optional[float] = None
+    lead_time_days: Optional[int] = None
     inventory_id: Optional[int] = None
     id: Optional[int] = None  # alias for inventory_id
     part_id: int
