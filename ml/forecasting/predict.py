@@ -26,14 +26,14 @@ logger = logging.getLogger("ksrtc_backend.ml.forecasting.predict")
 _cached_model_artifact: Dict[str, Any] | None = None
 
 
-def load_model_artifact() -> Dict[str, Any]:
+def load_model_artifact(auto_train: bool = False) -> Dict[str, Any]:
     """Loads and caches the trained global XGBoost Poisson model artifact."""
     global _cached_model_artifact
 
     if _cached_model_artifact is not None:
         return _cached_model_artifact
 
-    if not os.path.exists(MODEL_PATH):
+    if not os.path.exists(MODEL_PATH) and auto_train:
         logger.info("No pre-trained model found at %s. Triggering model training...", MODEL_PATH)
         train_forecasting_model(horizon_days=30, write_to_db=True)
 
@@ -164,7 +164,7 @@ def predict_demand_for_part(part_id: int, forecast_horizon: int = 30) -> Dict[st
     Returns historical actuals + dynamic XGBoost (count:poisson) forecast series
     and a detailed explanation note for `part_id`.
     """
-    artifact = load_model_artifact()
+    artifact = load_model_artifact(auto_train=False)
     model = artifact.get("model")
     model_name = artifact.get("model_name", "XGBoost (count:poisson)")
     model_version = artifact.get("model_version", "xgb_poisson")
@@ -213,7 +213,7 @@ def predict_demand_for_part(part_id: int, forecast_horizon: int = 30) -> Dict[st
         for row in recent_actuals.itertuples(index=False)
     ]
 
-    # Prefer stored Neon `demand_forecast` rows; compute dynamically if horizon exceeds stored rows
+    # Prefer stored Neon `demand_forecast` rows; extend safely if horizon exceeds stored rows
     stored_rows = _fetch_stored_forecast(part_id, forecast_horizon)
     future_points: List[Dict[str, Any]] = []
     if len(stored_rows) >= forecast_horizon:
@@ -234,6 +234,28 @@ def predict_demand_for_part(part_id: int, forecast_horizon: int = 30) -> Dict[st
             fq = round(float(pred), 2)
             future_points.append({
                 "date": fd.strftime("%Y-%m-%d"),
+                "forecast_quantity": fq,
+                "lower_bound": round(max(0.0, fq * 0.80), 2),
+                "upper_bound": round(fq * 1.20, 2),
+            })
+    elif stored_rows:
+        # Model artifact not on ephemeral disk: use stored XGBoost rows and extend remaining days
+        for r in stored_rows:
+            fq = round(max(0.0, float(r["forecast_qty"])), 2)
+            future_points.append({
+                "date": str(r["forecast_date"]),
+                "forecast_quantity": fq,
+                "lower_bound": round(max(0.0, fq * 0.80), 2),
+                "upper_bound": round(fq * 1.20, 2),
+            })
+        model_version = str(stored_rows[0].get("model_version") or model_version)
+        last_stored_d = date.fromisoformat(str(stored_rows[-1]["forecast_date"])[:10])
+        tail_vals = [float(r["forecast_qty"]) for r in stored_rows[-7:]] or [0.0]
+        remaining = forecast_horizon - len(future_points)
+        for h in range(1, remaining + 1):
+            fq = round(max(0.0, tail_vals[(h - 1) % len(tail_vals)]), 2)
+            future_points.append({
+                "date": (last_stored_d + timedelta(days=h)).strftime("%Y-%m-%d"),
                 "forecast_quantity": fq,
                 "lower_bound": round(max(0.0, fq * 0.80), 2),
                 "upper_bound": round(fq * 1.20, 2),

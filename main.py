@@ -32,6 +32,10 @@ DEPOT_NAME = "KSRTC Central Stores"
 # CORS configuration
 ALLOWED_ORIGINS_RAW = os.getenv("ALLOWED_ORIGINS", "*")
 ALLOWED_ORIGINS = [o.strip() for o in ALLOWED_ORIGINS_RAW.split(",") if o.strip()]
+if ALLOWED_ORIGINS and "*" not in ALLOWED_ORIGINS:
+    for dev_origin in ("http://localhost:5173", "http://127.0.0.1:5173"):
+        if dev_origin not in ALLOWED_ORIGINS:
+            ALLOWED_ORIGINS.append(dev_origin)
 
 
 @asynccontextmanager
