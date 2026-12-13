@@ -139,10 +139,10 @@ class InventoryItemResponse(BaseModel):
     reserved_stock: Optional[int] = 0
     available_stock: Optional[int] = 0
     stock_in_transit: Optional[int] = 0
-    reorder_point: int
-    reorderPoint: int  # alias for frontend
-    safety_stock: int
-    safetyStock: int  # alias for frontend
+    reorder_point: Optional[int] = None
+    reorderPoint: Optional[int] = None  # alias for frontend
+    safety_stock: Optional[int] = None
+    safetyStock: Optional[int] = None  # alias for frontend
     maximum_stock: int
     max_stock: int  # alias for frontend
     maxStock: int  # alias for frontend
@@ -152,9 +152,19 @@ class InventoryItemResponse(BaseModel):
     last_updated: Optional[datetime] = None
     updated_at: Optional[datetime] = None  # alias for frontend
     depot: str = "KSRTC Central Stores"
-    status: str  # Healthy, Warning, Critical
-    stockoutRisk: str  # Low, Medium, High
-    daysOfSupply: Optional[int] = 0
+    status: str  # Healthy, Warning, Critical, Unavailable
+    stockoutRisk: str  # Low, Medium, High, Unknown
+    daysOfSupply: Optional[float] = None
+    forecast_demand_30d: Optional[float] = None
+    avg_daily_forecast_demand: Optional[float] = None
+    demand_std_dev: Optional[float] = None
+    demand_variability_source: str = "unavailable"
+    service_level_pct: Optional[float] = None
+    z_score: Optional[float] = None
+    service_level_source: str = "default_95_pct_assumption"
+    calculation_status: str = "ok"
+    missing_inputs: List[str] = Field(default_factory=list)
+    is_read_only: bool = True
 
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)
 

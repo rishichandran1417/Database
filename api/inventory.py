@@ -79,6 +79,7 @@ def get_inventory(
     )
     response.headers["X-Total-Count"] = str(result["total"])
     response.headers["X-Request-ID"] = req_id
+    response.headers["Cache-Control"] = "no-store"
     return result
 
 

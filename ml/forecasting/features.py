@@ -82,6 +82,10 @@ def build_continuous_daily_series(
     """
     Reindexes each part_id over the continuous daily calendar [min_date, max_date],
     filling missing days with 0 consumption.
+
+    Assumption: Days without an `Issue` transaction are treated as 0 demand.
+    This does not separate true zero-demand days from stockout days or missing
+    transaction logs, so demand may be underestimated during stockout periods.
     """
     if df_raw.empty:
         return df_raw
